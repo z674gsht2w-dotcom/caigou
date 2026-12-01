@@ -1,0 +1,6 @@
+# 只上传 App 代码。需求文档、备份文件一律不上传
+*.md
+*.json
+!manifest.webmanifest
+*backup*
+.DS_Store
