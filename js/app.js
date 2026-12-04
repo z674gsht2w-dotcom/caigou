@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as F from './flow.js';
 import * as M from './money.js';
 
-const VERSION = '0.8.0';
+const VERSION = '0.8.1';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -1057,7 +1057,8 @@ async function sendoutView(pid) {
     <div class="card">
       <span class="label">现有库存</span>
       <span class="acct-n">${n} 件</span>
-      ${sortedCats(f).filter((c) => stock[c.id]).map((c) => `<div class="kv"><span>${esc(c.name)}</span><span>${stock[c.id]} 件</span></div>`).join('')}
+      ${sortedCats(f).filter((c) => stock[c.id] && c.active !== false).map((c) => `<div class="kv"><span>${esc(c.name)}</span><span>${stock[c.id]} 件</span></div>`).join('')}
+      ${sortedCats(f).some((c) => stock[c.id] && c.active === false) ? `<small class="hint">另有已停用的大类：${esc(sortedCats(f).filter((c) => stock[c.id] && c.active === false).map((c) => `${c.name} ${stock[c.id]} 件`).join('、'))}</small>` : ''}
     </div>
     ${n ? `<a class="btn orange big" href="#/sendout/${encodeURIComponent(pid)}/new">＋ 新建订单</a>` : '<div class="card empty">现在没有库存可以发</div>'}`,
   };
@@ -1084,12 +1085,14 @@ async function shipFormView({ pointId, shipId, opening }) {
   if (!isOpening && !p) throw new Error('这个代收点不存在了');
   const stock = isOpening ? null : (F.pointStock(f, cur?.id)[pid] || {});
   const chans = f.channels.filter((c) => c.active !== false || c.id === cur?.channelId).sort(byCreated);
-  const cats = sortedCats(f).filter((c) => (isOpening ? c.active !== false : stock[c.id] > 0) || cur?.qty?.[c.id]);
+  // 设置里停用的大类不出现（这批货原来用过的除外）
+  const cats = sortedCats(f).filter((c) => (c.active !== false && (isOpening || stock[c.id] > 0)) || cur?.qty?.[c.id]);
+  const offStock = isOpening ? [] : sortedCats(f).filter((c) => c.active === false && stock[c.id] > 0 && !cur?.qty?.[c.id]);
   const locked = cur?.status === 'done';
   const pts = f.points.filter((x) => x.active !== false || x.id === pid).sort(byCreated);
   const back = cur ? [`#/ship/view/${encodeURIComponent(cur.id)}`, '这批货'] : isOpening ? ['#/settings/opening', '期初库存和余额'] : [`#/sendout/${encodeURIComponent(pid)}`, '发往巴西'];
   const stockCard = '';
-  const stockText = isOpening ? '' : sortedCats(f).filter((c) => stock[c.id]).map((c) => `${c.name} ${stock[c.id]}`).join(' · ');
+  const stockText = isOpening ? '' : sortedCats(f).filter((c) => stock[c.id] && c.active !== false).map((c) => `${c.name} ${stock[c.id]}`).join(' · ');
   if (!isOpening && !cur && !cats.length) {
     return { title: '发往巴西', sub: `从 ${p.name} 发出`, back, html: `${stockCard}<div class="card empty">这个代收点现在没有库存可以发</div>` };
   }
@@ -1115,6 +1118,7 @@ async function shipFormView({ pointId, shipId, opening }) {
       </div>
       <span class="label">这次发走多少件（留空表示不发）${stockText ? `<br>库存${cur ? '（不算这批）' : ''}：${esc(stockText)}` : ''}</span>
       ${qtyGrid(cats, cur?.qty, 'q_', locked)}
+      ${offStock.length ? `<small class="hint">已停用的大类不显示（代收点还有 ${esc(offStock.map((c) => `${c.name} ${stock[c.id]} 件`).join('、'))}，要发的话先去设置重新启用）</small>` : ''}
       ${locked ? '<small class="hint warn">这批已到货，件数不能再改。要改先在详情里“撤回到货核对”。</small>' : ''}
       ${isOpening ? `<span class="label">每件货款（人民币，算成本用，可以以后补）</span>${qtyGrid(cats, cur?.goodsUnitCost, 'g_')}` : ''}
       <div class="grid2">
@@ -2814,6 +2818,22 @@ async function pinView(next) {
 }
 
 // 弹出输入密码的确认框，返回输入的密码；取消返回 null
+function askSheet(title, msg, okText) {
+  return new Promise((resolve) => {
+    const m = document.createElement('div');
+    m.className = 'sh-modal';
+    m.innerHTML = `<div class="sh-sheet form"><div class="sh-handle"></div><h2>${esc(title)}</h2>
+      <span class="hint">${esc(msg)}</span>
+      <button class="btn danger-fill big" type="button" id="sheetOk">${esc(okText)}</button>
+      <button class="btn block" type="button" id="sheetCancel">取消</button></div>`;
+    const close = (v) => { if (m.parentNode) m.parentNode.removeChild(m); resolve(v); };
+    m.addEventListener('click', (e) => { if (e.target === m) close(false); });
+    document.body.appendChild(m);
+    m.querySelector('#sheetCancel').addEventListener('click', () => close(false));
+    m.querySelector('#sheetOk').addEventListener('click', () => close(true));
+  });
+}
+
 function askPin(title, msg, okText = '确认删除', extra = '') {
   return new Promise((resolve) => {
     const m = document.createElement('div');
@@ -2832,7 +2852,7 @@ function askPin(title, msg, okText = '确认删除', extra = '') {
   });
 }
 
-// ---------- 批量删除：长按页面标题 2 秒才出现 ----------
+// ---------- 批量删除：连点底部标签（或“返回主页”）5 次才出现 ----------
 const BATCH = { on: false, sel: new Set(), onClick: null };
 
 function teardownBatch() {
@@ -2844,32 +2864,52 @@ function teardownBatch() {
   if (BATCH.onClick) { $('#main').removeEventListener('click', BATCH.onClick, true); BATCH.onClick = null; }
 }
 
+// 隐藏入口：在页面里连点它对应的底部标签 5 次（约 2 秒内）；没有底部标签的子页面连点“返回主页” 5 次。
+// 巴西店铺、设置不响应。点满后先输密码，通过才进入批量选择。
+const TAP = { key: '', times: [], navTimer: null };
+const NO_BATCH_TABS = ['brazil', 'settings'];
+
 function setupBatch() {
-  teardownBatch();
-  if (!$$('[data-bid]').length) return;
-  const h1 = $('#top h1');
-  if (!h1) return;
-  h1.classList.add('holdable');
-  let timer = null;
-  const begin = () => { clearTimeout(timer); timer = setTimeout(showBatchEntry, 2000); };
-  const cancel = () => clearTimeout(timer);
-  h1.addEventListener('touchstart', begin, { passive: true });
-  h1.addEventListener('mousedown', begin);
-  ['touchend', 'touchmove', 'touchcancel', 'mouseup', 'mouseleave'].forEach((ev) => h1.addEventListener(ev, cancel));
-  h1.addEventListener('contextmenu', (e) => e.preventDefault());
+  const home = $('#main > .btn.home');
+  if (!home) return;
+  home.addEventListener('click', (e) => {
+    // 先不跳转，等一下看是不是连点；不是连点就照常回主页
+    e.preventDefault();
+    clearTimeout(TAP.navTimer);
+    if (countTap(`home:${location.hash}`)) { startBatch(); return; }
+    TAP.navTimer = setTimeout(() => { TAP.times = []; location.hash = '#/home'; }, 450);
+  });
 }
 
-function showBatchEntry() {
-  if ($('#batchEntry') || BATCH.on) return;
-  const b = document.createElement('button');
-  b.type = 'button';
-  b.id = 'batchEntry';
-  b.className = 'btn danger block';
-  b.textContent = '批量删除';
-  $('#main').insertAdjacentElement('afterbegin', b);
-  $('#scroll').scrollTop = 0;
-  if (navigator.vibrate) navigator.vibrate(30);
-  b.addEventListener('click', () => { b.parentNode.removeChild(b); enterBatch(); });
+function countTap(key) {
+  const now = Date.now();
+  if (TAP.key !== key) { TAP.key = key; TAP.times = []; }
+  TAP.times = TAP.times.filter((t) => now - t < 2000);
+  TAP.times.push(now);
+  if (TAP.times.length >= 5) { TAP.times = []; return true; }
+  return false;
+}
+
+function setupTabTaps() {
+  $$('#nav a').forEach((a) => a.addEventListener('click', () => {
+    const tab = a.dataset.tab;
+    const curTab = tabOf[(location.hash.replace(/^#\/?/, '') || 'home').split('/')[0]] || 'home';
+    if (tab !== curTab || NO_BATCH_TABS.includes(tab)) { TAP.times = []; return; }
+    if (countTap(`tab:${tab}`)) startBatch();
+  }));
+}
+
+async function startBatch() {
+  if (BATCH.on || $('#pinAsk')) return;
+  if (!$$('[data-bid]').length) return toast('这个页面没有可以批量删除的记录');
+  if (!(await db.getKV('pin'))) {
+    if (confirm('批量删除要先在设置里设一个删除密码。现在去设置？')) location.hash = '#/settings/pin';
+    return;
+  }
+  const ans = await askPin('批量删除', '输入删除密码，进入批量选择。', '进入批量选择');
+  if (!ans) return;
+  if (!(await checkPin(ans.pin))) return alert('密码不对');
+  enterBatch();
 }
 
 function enterBatch() {
@@ -2936,9 +2976,7 @@ async function batchDelete() {
     if (confirm('批量删除要先在设置里设一个密码。现在去设置？')) { teardownBatch(); location.hash = '#/settings/pin'; }
     return;
   }
-  const ans = await askPin(`将删除 ${ids.length} 条`, '删除前会自动在本机存一份“删除前备份”，7 天内可以在 设置 → 撤销最近一次批量删除 恢复。');
-  if (!ans) return;
-  if (!(await checkPin(ans.pin))) return alert('密码不对，没有删除');
+  if (!(await askSheet(`将删除 ${ids.length} 条`, '删除前会自动在本机存一份“删除前备份”，7 天内可以在 设置 → 撤销最近一次批量删除 恢复。', `删除 ${ids.length} 条`))) return;
   if (!confirm(`再确认一次：删除这 ${ids.length} 条记录？`)) return;
   const f = await F.loadFlow();
   const { dels, puts } = cascade(ids, f);
@@ -3150,6 +3188,7 @@ async function start() {
   });
   window.addEventListener('hashchange', render);
   setupViewport();
+  setupTabTaps();
   await render();
   setupSW();
 }

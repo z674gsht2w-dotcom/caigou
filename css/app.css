@@ -285,3 +285,6 @@ body.batch main { padding-bottom: calc(90px + env(safe-area-inset-bottom)); }
 /* 选择框里的“＋ 添加” */
 .chip.add { background: transparent; border: 1px dashed rgba(255, 247, 239, .45); color: var(--muted); }
 .viewer .btn { min-width: 200px; }
+
+/* 连点标签或“返回主页”时不触发双击放大 */
+.nav a, .btn.home { touch-action: manipulation; -webkit-user-select: none; user-select: none; }
