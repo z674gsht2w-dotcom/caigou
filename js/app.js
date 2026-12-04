@@ -1,6 +1,6 @@
 import * as db from './db.js';
 
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -227,19 +227,52 @@ async function reminders() {
   return tips;
 }
 
+// ---------- 采购账户（只记数字，不做真实转账）----------
+// cnyIn：注入采购资金 {date, amount 注入总额, repay 其中用来还个人垫资的部分}
+// brlSpend：巴币开销 {date, brl 换出去的巴币, rate 当时汇率}，只做记录，不换算
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const byDateDesc = (a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || '');
+
+async function accountState(excludeId = null) {
+  const [opening, ins] = await Promise.all([db.getKV('opening'), db.listType('cnyIn')]);
+  let cny = opening?.cny ?? 0;
+  let debt = opening?.debt ?? 0;
+  for (const x of ins) {
+    if (x.id === excludeId) continue;
+    cny += (x.amount || 0) - (x.repay || 0);
+    debt -= x.repay || 0;
+  }
+  const r2 = (n) => Math.round(n * 100) / 100;
+  return { hasOpening: !!opening, cny: r2(cny), debt: r2(debt) };
+}
+
+async function brlState() {
+  const rows = (await db.listType('brlSpend')).sort(byDateDesc);
+  const m = monthKey();
+  const month = rows.filter((x) => (x.date || '').startsWith(m));
+  return {
+    rows,
+    monthTotal: month.reduce((s, x) => s + (x.brl || 0), 0),
+    monthCount: month.length,
+    total: rows.reduce((s, x) => s + (x.brl || 0), 0),
+    lastRate: rows[0]?.rate ?? null,
+  };
+}
+
 // ---------- 页面 ----------
 const views = {};
 const tabOf = { home: 'home', china: 'china', brazil: 'brazil', settings: 'settings' };
 
 views.home = async () => {
-  const [st, tips, opening] = await Promise.all([stageStats(), reminders(), db.getKV('opening')]);
+  const [st, tips, acct, brl] = await Promise.all([stageStats(), reminders(), accountState(), brlState()]);
   const pendingCount = st.shortages + tips.length;
   const d = new Date();
-  const stat = (href, t, n, s, cls = '') => `<a class="stat ${cls}" href="${href}"><span class="t">${t}</span><span class="n">${n}</span><span class="s">${s}</span></a>`;
+  const stat = (href, t, n, s, cls = '') => `<a class="stat ${cls}" href="${href}"><span class="t">${t}</span><span><span class="n">${n}</span><span class="s">${s}</span></span></a>`;
   return {
     title: '进货物流',
     sub: `中国采购 · ${d.getMonth() + 1}月`,
     nav: true,
+    fill: true,
     html: `
     <a class="btn orange hero" href="#/order/new">＋ 新建订单</a>
     <div class="grid2">
@@ -249,13 +282,187 @@ views.home = async () => {
       ${stat('#/arrival', '巴西到货', `${st.arrival.toCheck} 批待核对`, `巴西库存 ${st.arrival.stockPcs} 件`)}
       ${stat('#/pending', '待处理', `${pendingCount} 件事`, `少货 ${st.shortages} · 提醒 ${tips.length}`, 'cream')}
     </div>
-    <div class="card cream">
-      <span class="label">采购账户 · 人民币余额</span>
-      <span class="acct-n">${fmtCNY(opening?.cny ?? null)}</span>
-      <div class="kv"><span>个人垫资</span><span>${fmtCNY(opening?.debt ?? null)}</span></div>
-    </div>`,
+    <a class="card cream acct" href="#/acct/cny">
+      <span class="label">采购账户 · 人民币余额 ›</span>
+      <span class="acct-n">${acct.hasOpening ? fmtCNY(acct.cny) : '—'}</span>
+      <div class="kv"><span>个人垫资（还欠）</span><span>${acct.hasOpening ? fmtCNY(acct.debt) : '—'}</span></div>
+    </a>
+    <a class="card acct" href="#/acct/brl">
+      <span class="label">巴币开销 · 本月 ›</span>
+      <span class="acct-n">${fmtBRL(brl.monthTotal)}</span>
+      <div class="kv"><span>${brl.monthCount} 笔</span><span>${brl.lastRate ? `最近汇率 1 巴币 = ${num2(brl.lastRate, 4)} 元` : '还没有记录'}</span></div>
+    </a>`,
   };
 };
+
+// 人民币账户：注入采购资金
+views.acct = async (parts) => {
+  if (parts[1] === 'brl') return parts[2] === 'edit' ? brlEditView(parts[3]) : brlView();
+  if (parts[2] === 'edit') return cnyEditView(parts[3]);
+  const [acct, ins] = await Promise.all([accountState(), db.listType('cnyIn')]);
+  ins.sort(byDateDesc);
+  return {
+    title: '人民币账户',
+    sub: '采购资金（只记数字）',
+    back: ['#/home', '进货物流'],
+    html: `
+    <div class="card cream">
+      <span class="label">人民币余额</span>
+      <span class="acct-n">${fmtCNY(acct.cny)}</span>
+      <div class="kv"><span>个人垫资（还欠）</span><span>${fmtCNY(acct.debt)}</span></div>
+      ${acct.hasOpening ? '' : '<small class="hint warn">还没填期初余额，上面从 0 算起。去 设置 → 期初库存和余额 填写</small>'}
+    </div>
+    <a class="btn orange big" href="#/acct/cny/edit/new">＋ 注入采购资金</a>
+    <span class="label">注入记录</span>
+    ${ins.length ? `<div class="card rows">${ins.map((x) => `
+      <a class="row" href="#/acct/cny/edit/${encodeURIComponent(x.id)}">
+        <span>${esc(x.date)}${x.note ? ` · ${esc(x.note)}` : ''}<br><small class="hint">${x.repay ? `其中还垫资 ${fmtCNY(x.repay)}，进采购资金 ${fmtCNY(x.amount - x.repay)}` : '全部进采购资金'}</small></span>
+        <span class="right">+${fmtCNY(x.amount)} ›</span>
+      </a>`).join('')}</div>` : '<div class="card empty">还没有注入记录</div>'}
+    <p class="note">货款、人民币运费、借款等在 D 部分接上，余额会自动扣减。</p>`,
+  };
+};
+
+async function cnyEditView(idRaw) {
+  const id = idRaw === 'new' ? null : decodeURIComponent(idRaw);
+  const cur = id ? await db.getItem(id) : null;
+  if (id && !cur) throw new Error('这条记录不存在了');
+  const acct = await accountState(id); // 不算这条本身
+  const fields = [
+    { k: 'date', label: '日期', type: 'date', req: true },
+    { k: 'amount', label: '注入金额', type: 'num', unit: '元', req: true },
+    { k: 'note', label: '备注' },
+  ];
+  const initRepay = cur ? (cur.repay > 0 ? 'yes' : 'no') : '';
+  return {
+    title: cur ? '修改注入记录' : '注入采购资金',
+    back: ['#/acct/cny', '人民币账户'],
+    html: `
+    <form id="f" class="card form">
+      ${fieldHTML(fields[0], cur?.date ?? today())}
+      ${fieldHTML(fields[1], cur?.amount)}
+      <div id="repayBox" class="form" ${acct.debt > 0 ? '' : 'hidden'}>
+        <span class="field"><span>个人垫资还欠 <b>${fmtCNY(acct.debt)}</b>，这次要还吗？</span></span>
+        <div class="chips">
+          <button type="button" class="chip ${initRepay === 'no' ? 'on' : ''}" data-repay="no">不还款，全部注入</button>
+          <button type="button" class="chip ${initRepay === 'yes' ? 'on' : ''}" data-repay="yes">直接扣除，还垫资</button>
+        </div>
+        <div class="hint" id="preview"></div>
+      </div>
+      ${fieldHTML(fields[2], cur?.note)}
+      <button class="btn orange big" type="submit">保存</button>
+    </form>
+    ${cur ? `<button type="button" class="btn block danger" id="del">删除这条记录</button>
+      <small class="hint">创建：${esc(WHO[cur.createdBy] || '')} ${fmtTime(cur.createdAt)}；最后修改：${esc(WHO[cur.updatedBy] || '')} ${fmtTime(cur.updatedAt)}</small>` : ''}`,
+    bind() {
+      let choice = initRepay;
+      const calc = () => {
+        const amt = parseNum($('#f_amount').value);
+        if (!(acct.debt > 0)) return { repay: 0 };
+        if (!(amt > 0) || !choice) { $('#preview').textContent = ''; return null; }
+        const repay = choice === 'yes' ? Math.min(amt, acct.debt) : 0;
+        $('#preview').textContent = `结果：采购资金 +${fmtCNY(amt - repay)}，个人垫资 ${fmtCNY(acct.debt)} → ${fmtCNY(acct.debt - repay)}`;
+        return { repay };
+      };
+      $$('[data-repay]').forEach((b) => b.addEventListener('click', () => {
+        choice = b.dataset.repay;
+        $$('[data-repay]').forEach((x) => x.classList.toggle('on', x === b));
+        calc();
+      }));
+      $('#f_amount').addEventListener('input', calc);
+      calc();
+      $('#f').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const d = readForm(e.target, fields);
+          if (!(d.amount > 0)) throw new Error('注入金额要大于 0');
+          if (acct.debt > 0 && !choice) throw new Error('个人垫资还有欠款，请先选：不还款，或直接扣除');
+          const { repay } = calc();
+          await db.saveItem({ ...(cur || { type: 'cnyIn' }), ...d, repay: Math.round(repay * 100) / 100 }, await who());
+          toast('已保存');
+          location.hash = '#/acct/cny';
+        } catch (err) { alert(err.message); }
+      });
+      $('#del')?.addEventListener('click', async () => {
+        if (!confirm('删除这条注入记录？余额和个人垫资会跟着改回去。')) return;
+        await db.deleteItem(cur.id, await who());
+        location.hash = '#/acct/cny';
+      });
+    },
+  };
+}
+
+// 巴币开销：只记录换出去的巴币和当时汇率
+async function brlView() {
+  const b = await brlState();
+  const groups = {};
+  for (const x of b.rows) (groups[(x.date || '').slice(0, 7)] ||= []).push(x);
+  return {
+    title: '巴币开销',
+    sub: '换成人民币的巴币（只做记录）',
+    back: ['#/home', '进货物流'],
+    html: `
+    <div class="card">
+      <span class="label">本月合计</span>
+      <span class="acct-n">${fmtBRL(b.monthTotal)}</span>
+      <div class="kv"><span>全部合计</span><span>${fmtBRL(b.total)}</span></div>
+    </div>
+    <a class="btn orange big" href="#/acct/brl/edit/new">＋ 记一笔巴币开销</a>
+    ${Object.keys(groups).length ? Object.entries(groups).map(([m, rows]) => `
+      <span class="label">${m} · 合计 ${fmtBRL(rows.reduce((s, x) => s + (x.brl || 0), 0))}</span>
+      <div class="card rows">${rows.map((x) => `
+        <a class="row" href="#/acct/brl/edit/${encodeURIComponent(x.id)}">
+          <span>${esc(x.date)}${x.note ? ` · ${esc(x.note)}` : ''}<br><small class="hint">汇率 1 巴币 = ${x.rate != null ? num2(x.rate, 4) : '—'} 元</small></span>
+          <span class="right">${fmtBRL(x.brl)} ›</span>
+        </a>`).join('')}</div>`).join('') : '<div class="card empty">还没有记录</div>'}`,
+  };
+}
+
+async function brlEditView(idRaw) {
+  const id = idRaw === 'new' ? null : decodeURIComponent(idRaw);
+  const cur = id ? await db.getItem(id) : null;
+  if (id && !cur) throw new Error('这条记录不存在了');
+  const b = await brlState();
+  const fields = [
+    { k: 'date', label: '日期', type: 'date', req: true },
+    { k: 'brl', label: '巴币金额', type: 'num', unit: 'R$', req: true },
+    { k: 'rate', label: '汇率：1 巴币 = ? 人民币', type: 'num', unit: '元', req: true, hint: '只做记录，App 不会去换算人民币' },
+    { k: 'note', label: '备注' },
+  ];
+  return {
+    title: cur ? '修改巴币开销' : '记一笔巴币开销',
+    back: ['#/acct/brl', '巴币开销'],
+    html: `
+    <form id="f" class="card form">
+      ${fieldHTML(fields[0], cur?.date ?? today())}
+      ${fieldHTML(fields[1], cur?.brl)}
+      ${fieldHTML(fields[2], cur?.rate ?? b.lastRate)}
+      ${fieldHTML(fields[3], cur?.note)}
+      <button class="btn orange big" type="submit">保存</button>
+    </form>
+    ${cur ? `<button type="button" class="btn block danger" id="del">删除这条记录</button>
+      <small class="hint">创建：${esc(WHO[cur.createdBy] || '')} ${fmtTime(cur.createdAt)}；最后修改：${esc(WHO[cur.updatedBy] || '')} ${fmtTime(cur.updatedAt)}</small>` : ''}`,
+    bind() {
+      $('#f').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const d = readForm(e.target, fields);
+          if (!(d.brl > 0)) throw new Error('巴币金额要大于 0');
+          if (!(d.rate > 0)) throw new Error('汇率要大于 0');
+          if ((d.rate < 0.3 || d.rate > 5) && !confirm(`1 巴币 = ${d.rate} 元，看起来不太对（是不是填反了？）。仍然保存？`)) return;
+          await db.saveItem({ ...(cur || { type: 'brlSpend' }), ...d }, await who());
+          toast('已保存');
+          location.hash = '#/acct/brl';
+        } catch (err) { alert(err.message); }
+      });
+      $('#del')?.addEventListener('click', async () => {
+        if (!confirm('删除这条巴币开销记录？')) return;
+        await db.deleteItem(cur.id, await who());
+        location.hash = '#/acct/brl';
+      });
+    },
+  };
+}
 
 const later = (part, what) => `<div class="card empty">${what}<br>在 ${part} 部分做。</div>`;
 
@@ -300,7 +507,22 @@ views.settings = async (parts) => {
   if (sub === 'rate') return rateEditView(parts[2]);
   if (sub === 'opening') return openingView();
   if (sub === 'reminders') return remindersView();
-  if (sub === 'money') return { title: '汇款进账户 / 借款 / 还款', back: ['#/settings', '设置'], html: later('D', '汇款、借款、还款') };
+  if (sub === 'money') {
+    return {
+      title: '汇款进账户 / 借款 / 还款',
+      back: ['#/settings', '设置'],
+      html: `
+      <div class="card rows">
+        <a class="row" href="#/acct/cny/edit/new"><span>注入采购资金（人民币）</span><span class="right">可同时还个人垫资 ›</span></a>
+        <a class="row" href="#/acct/brl/edit/new"><span>记一笔巴币开销</span><span class="right">›</span></a>
+      </div>
+      <div class="card rows">
+        <a class="row" href="#/acct/cny"><span>人民币账户明细</span><span class="right">›</span></a>
+        <a class="row" href="#/acct/brl"><span>巴币开销明细</span><span class="right">›</span></a>
+      </div>
+      <p class="note">“向个人借入”（增加个人垫资）在 D 部分做。</p>`,
+    };
+  }
   if (sub === 'ledger') return { title: '供应商账', back: ['#/settings', '设置'], html: later('D', '每家供应商的账（货款、付款、退款，谁欠谁）') };
 
   const [w, items, last] = await Promise.all([who(), db.allItems(), db.getKV('lastBackup')]);
@@ -639,6 +861,7 @@ async function render() {
     ${v.back ? `<a class="back" href="${v.back[0]}">‹ ${esc(v.back[1])}</a>` : ''}
     <div class="head"><h1>${esc(v.title)}</h1>${v.sub ? `<div class="sub">${esc(v.sub)}</div>` : ''}</div>`;
   $('#main').innerHTML = head + v.html;
+  $('#main').classList.toggle('fill', !!v.fill);
   document.title = `${v.title} · Mailatu 采购`;
   const nav = $('#nav');
   nav.hidden = !v.nav;
