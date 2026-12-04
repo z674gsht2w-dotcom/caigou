@@ -1,6 +1,6 @@
 import * as db from './db.js';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -30,6 +30,7 @@ const fmtTime = (iso) => {
   const d = new Date(iso);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
+const fmtMD = (iso) => { const d = new Date(iso); return `${d.getMonth() + 1}月${d.getDate()}日`; };
 const daysSince = (iso) => (iso ? Math.floor((Date.now() - new Date(iso).getTime()) / 86400000) : null);
 
 function toast(msg, ms = 1800) {
@@ -61,9 +62,14 @@ async function copyText(text) {
 const isStandalone = () => window.navigator.standalone === true || window.matchMedia('(display-mode: standalone)').matches;
 
 // ---------- 设置类数据的定义 ----------
+// 运费算法：sent = 按发出重量全付（快递那种）；arrived = 按到达重量付（人带那种）
+const BILLING = { sent: '按发出重量全付', arrived: '按到达重量付' };
+const billingOf = (ch) => ch?.billing || (ch?.name === '人带' ? 'arrived' : 'sent');
+
 const ENT = {
   supplier: {
-    title: '供应商',
+    noun: '供应商',
+    listTitle: '供应商',
     fields: [
       { k: 'name', label: '名称', req: true },
       { k: 'payMode', label: '结算方式', type: 'select', opts: [['prepay', '先款后货'], ['postpay', '先货后款']], def: 'prepay' },
@@ -74,7 +80,8 @@ const ENT = {
     sub: (x) => [x.payMode === 'postpay' ? '先货后款' : '先款后货', x.payMethod === 'alipay' ? '支付宝' : '微信', x.cycle].filter(Boolean).join(' · '),
   },
   point: {
-    title: '中国代收点',
+    noun: '代收点',
+    listTitle: '代收点和我的代号',
     fields: [
       { k: 'name', label: '名称', req: true, hint: '例如：A' },
       { k: 'code', label: '我的代号', hint: '寄件时要写给代收点的代号' },
@@ -86,34 +93,39 @@ const ENT = {
     sub: (x) => [x.code && `代号 ${x.code}`, x.address].filter(Boolean).join(' · '),
   },
   channel: {
-    title: '发往巴西渠道',
+    noun: '渠道',
+    listTitle: '发货渠道',
     fields: [
       { k: 'name', label: '名称', req: true },
+      { k: 'billing', label: '运费怎么算', type: 'select', opts: [['sent', '按发出重量全付（快递那种）'], ['arrived', '按到达重量付（人带那种）']], def: (x) => billingOf(x),
+        hint: '全付：丢了也照付运费，丢件的运费算进损失。按到达付：只付到达那部分的运费，全丢不付。' },
       { k: 'currency', label: '运费币种（默认）', type: 'select', opts: [['CNY', '人民币'], ['BRL', '巴币']], def: 'BRL' },
-      { k: 'pricePerKg', label: '每公斤单价', type: 'num', unit: '/公斤', hint: '含税。用来给运费算建议数，实际运费以你填的为准' },
+      { k: 'pricePerKg', label: '每公斤金额（默认）', type: 'num', unit: '/公斤', hint: '含税。发货时自动填上，可以改' },
       { k: 'note', label: '备注', type: 'textarea' },
     ],
-    sub: (x) => `${CUR[x.currency] || ''}${x.pricePerKg != null ? ` · ${fmtMoney(x.pricePerKg, x.currency)}/公斤` : ' · 单价未填'}`,
+    sub: (x) => [BILLING[billingOf(x)], CUR[x.currency], x.pricePerKg != null ? `${fmtMoney(x.pricePerKg, x.currency)}/公斤` : '每公斤金额未填'].filter(Boolean).join(' · '),
   },
   category: {
-    title: '大类',
+    noun: '大类',
+    listTitle: '参考价和单件重量',
     fields: [
       { k: 'name', label: '名称', req: true },
       { k: 'refPrice', label: '参考进货价', type: 'num', unit: '元/件', hint: '按整包填总成本时，用这个比例拆到各大类' },
-      { k: 'unitWeight', label: '单件重量', type: 'num', unit: '克/件', hint: '每类称一次即可。混装运费按重量分摊' },
+      { k: 'unitWeight', label: '单件重量', type: 'num', unit: '克/件', hint: '每类称一次即可。混装运费、到达重量都按它分摊' },
       { k: 'note', label: '备注', type: 'textarea' },
     ],
     sub: (x) => [x.refPrice != null ? `参考价 ¥${num2(x.refPrice)}` : '参考价未填', x.unitWeight != null ? `${num2(x.unitWeight, 0)} 克/件` : '重量未填', x.note].filter(Boolean).join(' · '),
   },
 };
 
-// 第一次打开时填入的默认大类和渠道（只有名称和币种，不含金额）
+// 第一次打开时填入的默认大类和渠道（只有名称和算法，不含金额）
 const SEED = {
   category: [
     { name: '花纹' }, { name: '卡包' }, { name: '铁壳' }, { name: '钢化膜' }, { name: '其他', note: '镜头膜、挂绳等' },
   ],
   channel: [
-    { name: '快递小包', currency: 'CNY' }, { name: '空运', currency: 'BRL' }, { name: '海运', currency: 'BRL', note: '少量' }, { name: '人带', currency: 'BRL' },
+    { name: '快递小包', currency: 'CNY', billing: 'sent' }, { name: '空运', currency: 'BRL', billing: 'sent' },
+    { name: '海运', currency: 'BRL', billing: 'sent', note: '少量' }, { name: '人带', currency: 'BRL', billing: 'arrived' },
   ],
 };
 
@@ -137,11 +149,14 @@ async function seedIfNeeded() {
   await db.setKV('seeded', true);
 }
 
-const byCreated = (a, b) => (a.createdAt || '').localeCompare(b.createdAt || '');
+// 按创建时间排；默认项（同一时刻创建）按默认顺序排
+const seedIdx = (x) => { const i = (SEED[x.type] || []).findIndex((s) => s.name === x.name); return i < 0 ? 999 : i; };
+const byCreated = (a, b) => (a.createdAt || '').slice(0, 19).localeCompare((b.createdAt || '').slice(0, 19)) || seedIdx(a) - seedIdx(b) || (a.createdAt || '').localeCompare(b.createdAt || '');
 
 // ---------- 表单 ----------
-function fieldHTML(f, val) {
-  const v = val ?? f.def ?? '';
+function fieldHTML(f, val, ctx = {}) {
+  const dflt = typeof f.def === 'function' ? f.def(ctx) : f.def;
+  const v = val ?? dflt ?? '';
   const name = `name="${f.k}" id="f_${f.k}"`;
   let input;
   if (f.type === 'select') {
@@ -157,7 +172,7 @@ function fieldHTML(f, val) {
   } else {
     input = `<input ${name} autocomplete="off" ${f.inputmode ? `inputmode="${f.inputmode}"` : ''} value="${esc(v)}">`;
   }
-  return `<label class="field"><span class="lbl">${esc(f.label)}${f.req ? ' <b class="req">*</b>' : ''}</span>
+  return `<label class="field"><span>${esc(f.label)}${f.req ? ' <b class="req">*</b>' : ''}</span>
     <span class="inrow">${input}${f.unit ? `<span class="unit">${esc(f.unit)}</span>` : ''}</span>
     ${f.hint ? `<small class="hint">${esc(f.hint)}</small>` : ''}</label>`;
 }
@@ -180,72 +195,102 @@ function readForm(form, fields) {
   return out;
 }
 
-// ---------- 页面 ----------
-const views = {};
+// ---------- 首页数字和提醒 ----------
+// 流程记录在 B、C 部分加入；现在先返回 0
+async function stageStats() {
+  return {
+    courier: { orders: 0, pcs: 0 },
+    collect: { toCheck: 0, stockPcs: 0 },
+    transit: { batches: 0, pcs: 0 },
+    arrival: { toCheck: 0, stockPcs: 0 },
+    shortages: 0,
+  };
+}
 
-views.home = async () => {
+async function reminders() {
   const [opening, rates, lastBackup, items] = await Promise.all([
     db.getKV('opening'), db.listType('rate'), db.getKV('lastBackup'), db.allItems(),
   ]);
   const of = (t) => items.filter((x) => x.type === t && x.active !== false);
   const curM = monthKey();
-  const rate = rates.find((r) => r.month === curM);
-
   const tips = [];
-  if (!isStandalone()) tips.push({ text: '建议用 Safari「分享 → 添加到主屏幕」，以后从主屏幕图标打开（数据更安全，断网也能用）' });
+  if (!isStandalone()) tips.push({ text: '用 Safari「分享 → 添加到主屏幕」，以后从主屏幕图标打开（数据更安全，断网也能用）' });
   if (!opening) tips.push({ text: '还没填期初余额', href: '#/settings/opening' });
-  if (!rate) tips.push({ text: `本月（${curM}）汇率还没填`, href: '#/settings/rates' });
+  if (!rates.some((r) => r.month === curM)) tips.push({ text: `本月（${curM}）汇率还没填`, href: '#/settings/rates' });
   if (!of('supplier').length) tips.push({ text: '还没添加供应商', href: '#/settings/list/supplier' });
   if (!of('point').length) tips.push({ text: '还没添加代收点', href: '#/settings/list/point' });
   const catMissing = of('category').filter((c) => c.refPrice == null || c.unitWeight == null);
-  if (catMissing.length) tips.push({ text: `${catMissing.length} 个大类还没填参考进货价或单件重量`, href: '#/settings/list/category' });
-  const chMissing = of('channel').filter((c) => c.pricePerKg == null);
-  if (chMissing.length) tips.push({ text: `${chMissing.length} 个渠道还没填每公斤单价`, href: '#/settings/list/channel' });
+  if (catMissing.length) tips.push({ text: `${catMissing.length} 个大类还没填参考价或单件重量`, href: '#/settings/list/category' });
   const bd = daysSince(lastBackup);
-  if (bd == null) tips.push({ text: '还没导出过备份', href: '#/settings/backup', warn: true });
-  else if (bd >= 7) tips.push({ text: `已经 ${bd} 天没导出备份`, href: '#/settings/backup', warn: true });
+  if (bd == null) tips.push({ text: '还没导出过备份', href: '#/settings', warn: true });
+  else if (bd >= 7) tips.push({ text: `已经 ${bd} 天没导出备份`, href: '#/settings', warn: true });
+  return tips;
+}
 
-  const stages = ['国内在途', '代收点', '少货待处理', '运往巴西途中', '巴西未拆包'];
-  const cny = opening?.cny ?? null;
-  const debt = opening?.debt ?? null;
+// ---------- 页面 ----------
+const views = {};
+const tabOf = { home: 'home', china: 'china', brazil: 'brazil', settings: 'settings' };
 
+views.home = async () => {
+  const [st, tips, opening] = await Promise.all([stageStats(), reminders(), db.getKV('opening')]);
+  const pendingCount = st.shortages + tips.length;
+  const d = new Date();
+  const stat = (href, t, n, s, cls = '') => `<a class="stat ${cls}" href="${href}"><span class="t">${t}</span><span class="n">${n}</span><span class="s">${s}</span></a>`;
   return {
-    title: 'Mailatu 采购',
+    title: '进货物流',
+    sub: `中国采购 · ${d.getMonth() + 1}月`,
+    nav: true,
     html: `
-    <section class="acct">
-      <div class="acct-card main">
-        <div class="acct-name">人民币账户</div>
-        <div class="acct-num">${fmtCNY(cny)}</div>
-        <div class="acct-sub">欠个人资金 ${fmtCNY(debt)}</div>
-      </div>
-      <div class="acct-card">
-        <div class="acct-name">巴币账户 · 本月支出</div>
-        <div class="acct-num">${fmtBRL(0)}</div>
-        <div class="acct-sub">${rate ? `本月汇率 1 巴币 = ${num2(rate.rate, 4)} 元` : '本月汇率未填'}</div>
-      </div>
-    </section>
-
-    ${tips.length ? `<h3 class="sec">提醒</h3><div class="card list">${tips.map((t) =>
-      t.href ? `<a class="row tip ${t.warn ? 'warn' : ''}" href="${t.href}"><span>${esc(t.text)}</span><span class="chev">›</span></a>`
-             : `<div class="row tip"><span>${esc(t.text)}</span></div>`).join('')}</div>` : ''}
-
-    <h3 class="sec">各阶段</h3>
-    <div class="card list">
-      ${stages.map((s) => `<div class="row"><span>${s}</span><span class="muted">0 件 · —</span></div>`).join('')}
+    <a class="btn orange hero" href="#/order/new">＋ 新建订单</a>
+    <div class="grid2">
+      ${stat('#/courier', '供应商快递', `${st.courier.orders} 单`, `${st.courier.pcs} 件，等签收`)}
+      ${stat('#/collect', '代收点', `${st.collect.toCheck} 单待核对`, `已入库 ${st.collect.stockPcs} 件`)}
+      ${stat('#/transit', '巴西在途', `${st.transit.batches} 批`, `${st.transit.pcs} 件在路上`)}
+      ${stat('#/arrival', '巴西到货', `${st.arrival.toCheck} 批待核对`, `巴西库存 ${st.arrival.stockPcs} 件`)}
+      ${stat('#/pending', '待处理', `${pendingCount} 件事`, `少货 ${st.shortages} · 提醒 ${tips.length}`, 'cream')}
     </div>
-    <p class="foot">流程记录在第 2、3 步做好后显示 · 版本 ${VERSION}</p>`,
+    <div class="card cream">
+      <span class="label">采购账户 · 人民币余额</span>
+      <span class="acct-n">${fmtCNY(opening?.cny ?? null)}</span>
+      <div class="kv"><span>个人垫资</span><span>${fmtCNY(opening?.debt ?? null)}</span></div>
+    </div>`,
   };
 };
 
-views.flow = async () => ({
-  title: '记录',
-  html: `<div class="card empty">流程记录（供应商发出 → 代收点 → 发往巴西 → 到货 → 上架）<br>在第 2、3 步做。</div>`,
-});
+const later = (part, what) => `<div class="card empty">${what}<br>在 ${part} 部分做。</div>`;
 
-views.ledger = async () => ({
-  title: '供应商账',
-  html: `<div class="card empty">供应商账和采购账户在第 5 步做。</div>`,
-});
+views.order = async () => ({ title: '新建订单', sub: '供应商在设置里添加', back: ['#/home', '进货物流'], html: later('B', '新建订单') });
+views.courier = async () => ({ title: '快递在途', sub: '点“已签收”，货进代收点', back: ['#/home', '进货物流'], html: later('B', '快递在途') });
+views.collect = async () => ({ title: '代收点', sub: '核对数量', back: ['#/home', '进货物流'], html: later('B', '代收点核对和库存') });
+views.transit = async () => ({ title: '巴西在途', sub: '到了就点“到巴西了”去核对', back: ['#/home', '进货物流'], html: later('C', '巴西在途') });
+views.arrival = async () => ({ title: '巴西到货核对', sub: '核对实收数量', back: ['#/home', '进货物流'], html: later('C', '巴西到货核对') });
+
+views.pending = async () => {
+  const tips = await reminders();
+  return {
+    title: '待处理',
+    sub: '少货和提醒',
+    back: ['#/home', '进货物流'],
+    html: `
+    <span class="label">少货</span>
+    <div class="card empty">代收点少收的件会显示在这里（B 部分做）</div>
+    <span class="label">提醒</span>
+    ${tips.length ? `<div class="card rows">${tips.map((t) => t.href
+      ? `<a class="row" href="${t.href}"><span${t.warn ? ' style="color:var(--orange)"' : ''}>${esc(t.text)}</span><span class="right">›</span></a>`
+      : `<div class="row"><span>${esc(t.text)}</span></div>`).join('')}</div>`
+      : '<div class="card empty">没有提醒</div>'}`,
+  };
+};
+
+views.china = async () => {
+  const d = new Date();
+  return { title: '中国货', sub: `销售与库存 · ${d.getMonth() + 1}月`, nav: true, html: later('E', '各大类销售、巴西库存') };
+};
+
+views.brazil = async () => {
+  const d = new Date();
+  return { title: '巴西店铺', sub: `营业额与利润 · ${d.getMonth() + 1}月`, nav: true, html: later('E', '营业额、本月利润（月报）') };
+};
 
 views.settings = async (parts) => {
   const sub = parts[1];
@@ -255,46 +300,51 @@ views.settings = async (parts) => {
   if (sub === 'rate') return rateEditView(parts[2]);
   if (sub === 'opening') return openingView();
   if (sub === 'reminders') return remindersView();
-  if (sub === 'backup') return backupView();
+  if (sub === 'money') return { title: '汇款进账户 / 借款 / 还款', back: ['#/settings', '设置'], html: later('D', '汇款、借款、还款') };
+  if (sub === 'ledger') return { title: '供应商账', back: ['#/settings', '设置'], html: later('D', '每家供应商的账（货款、付款、退款，谁欠谁）') };
 
-  const w = await who();
-  const items = await db.allItems();
+  const [w, items, last] = await Promise.all([who(), db.allItems(), db.getKV('lastBackup')]);
   const cnt = (t) => items.filter((x) => x.type === t && x.active !== false).length;
-  const row = (href, label, extra = '') => `<a class="row" href="${href}"><span>${label}</span><span class="muted">${extra} <span class="chev">›</span></span></a>`;
+  const row = (href, label, right = '') => `<a class="row" href="${href}"><span>${label}</span><span class="right">${right} ›</span></a>`;
   return {
     title: '设置',
+    sub: '提交和管理',
+    nav: true,
     html: `
-    <h3 class="sec">本机记录人</h3>
-    <div class="card"><div class="seg" id="whoSeg">
-      ${Object.entries(WHO).map(([k, v]) => `<button type="button" data-who="${k}" class="${k === w ? 'on' : ''}">${v}</button>`).join('')}
-    </div><small class="hint pad">每条记录和更正都会记下是谁做的</small></div>
-
-    <h3 class="sec">固定选项</h3>
-    <div class="card list">
+    <a class="btn orange big" href="#/settings/rates">提交本月汇率和支出</a>
+    <span class="label">记钱</span>
+    <div class="card rows">
+      ${row('#/settings/money', '汇款进账户 / 借款 / 还款')}
+      ${row('#/settings/ledger', '供应商账', `${cnt('supplier')} 家`)}
+    </div>
+    <span class="label">固定选项</span>
+    <div class="card rows">
       ${row('#/settings/list/supplier', '供应商', cnt('supplier'))}
-      ${row('#/settings/list/point', '中国代收点', cnt('point'))}
-      ${row('#/settings/list/channel', '发往巴西渠道', cnt('channel'))}
-      ${row('#/settings/list/category', '大类', cnt('category'))}
+      ${row('#/settings/list/point', '代收点和我的代号', cnt('point'))}
+      ${row('#/settings/list/channel', '发货渠道', cnt('channel'))}
+      ${row('#/settings/list/category', '参考价和单件重量', `${cnt('category')} 类`)}
+      ${row('#/settings/opening', '期初库存和余额')}
     </div>
-
-    <h3 class="sec">金额</h3>
-    <div class="card list">
-      ${row('#/settings/rates', '每月汇率', items.filter((x) => x.type === 'rate').length)}
-      ${row('#/settings/opening', '期初余额')}
+    <span class="label">数据</span>
+    <div class="card rows">
+      <button type="button" class="row" id="exp"><span>导出备份</span><span class="right">${last ? `上次 ${fmtMD(last)}` : '还没导出过'} ›</span></button>
+      <button type="button" class="row" id="imp"><span>导入备份</span><span class="right">›</span></button>
     </div>
-
-    <h3 class="sec">其他</h3>
-    <div class="card list">
+    <span class="label">其他</span>
+    <div class="card rows">
+      <button type="button" class="row" id="whoBtn"><span>本机记录人</span><span class="right">${WHO[w]} ›</span></button>
       ${row('#/settings/reminders', '提醒天数')}
-      ${row('#/settings/backup', '备份与恢复')}
     </div>
     <p class="foot">版本 ${VERSION}</p>`,
     bind() {
-      $$('#whoSeg button').forEach((b) => b.addEventListener('click', async () => {
-        await db.setKV('who', b.dataset.who);
-        toast(`本机记录人：${WHO[b.dataset.who]}`);
+      $('#exp').addEventListener('click', doExport);
+      $('#imp').addEventListener('click', () => $('#importFile').click());
+      $('#whoBtn').addEventListener('click', async () => {
+        const next = w === 'me' ? 'wife' : 'me';
+        await db.setKV('who', next);
+        toast(`本机记录人：${WHO[next]}`);
         render();
-      }));
+      });
     },
   };
 };
@@ -305,21 +355,21 @@ async function listView(type) {
   const rows = (await db.listType(type)).sort(byCreated);
   const card = (x) => `
     <div class="item ${x.active === false ? 'off' : ''}">
-      <a class="item-main" href="#/settings/edit/${type}/${encodeURIComponent(x.id)}">
-        <div class="item-title">${esc(x.name)}${x.active === false ? ' <span class="badge">已停用</span>' : ''}</div>
+      <a href="#/settings/edit/${type}/${encodeURIComponent(x.id)}">
+        <div class="item-title"><span>${esc(x.name)}</span>${x.active === false ? '<span class="tag">已停用</span>' : '<span class="muted">›</span>'}</div>
         <div class="item-sub">${esc(E.sub(x))}</div>
       </a>
-      ${type === 'point' ? `<div class="item-acts">
-        ${x.code ? `<button type="button" class="btn sm" data-copy="code" data-id="${esc(x.id)}">复制代号</button>` : ''}
-        <button type="button" class="btn sm" data-copy="all" data-id="${esc(x.id)}">复制地址+代号</button>
+      ${type === 'point' ? `<div class="btns">
+        ${x.code ? `<button type="button" class="btn" data-copy="code" data-id="${esc(x.id)}">复制代号</button>` : ''}
+        <button type="button" class="btn" data-copy="all" data-id="${esc(x.id)}">复制地址+代号</button>
       </div>` : ''}
     </div>`;
   return {
-    title: E.title,
-    back: '#/settings',
+    title: E.listTitle,
+    back: ['#/settings', '设置'],
     html: `
-      ${rows.length ? `<div class="items">${rows.map(card).join('')}</div>` : `<div class="card empty">还没有${E.title}</div>`}
-      <a class="btn primary block" href="#/settings/edit/${type}/new">＋ 添加${E.title}</a>`,
+      ${rows.length ? rows.map(card).join('') : `<div class="card empty">还没有${E.noun}</div>`}
+      <a class="btn orange big" href="#/settings/edit/${type}/new">＋ 添加${E.noun}</a>`,
     bind() {
       $$('[data-copy]').forEach((b) => b.addEventListener('click', () => {
         const x = rows.find((r) => r.id === b.dataset.id);
@@ -346,18 +396,18 @@ async function editView(type, idRaw) {
   const cur = id ? await db.getItem(id) : null;
   if (id && !cur) throw new Error('这条记录不存在了');
   return {
-    title: `${cur ? '修改' : '添加'}${E.title}`,
-    back: `#/settings/list/${type}`,
+    title: `${cur ? '修改' : '添加'}${E.noun}`,
+    back: [`#/settings/list/${type}`, E.listTitle],
     html: `
     <form id="f" class="card form">
-      ${E.fields.map((f) => fieldHTML(f, cur?.[f.k])).join('')}
-      <button class="btn primary block" type="submit">保存</button>
+      ${E.fields.map((f) => fieldHTML(f, cur?.[f.k], cur || {})).join('')}
+      <button class="btn orange big" type="submit">保存</button>
     </form>
     ${cur ? `<div class="card form">
-      ${type === 'point' ? `<button type="button" class="btn block" id="copyAll">复制地址+代号</button>` : ''}
+      ${type === 'point' ? '<button type="button" class="btn block" id="copyAll">复制地址+代号</button>' : ''}
       <button type="button" class="btn block" id="toggle">${cur.active === false ? '重新启用' : '停用（不再出现在选项里）'}</button>
-      <button type="button" class="btn danger block" id="del">删除</button>
-      <small class="hint pad">已经被记录用过的不能删除，只能停用。<br>创建：${esc(WHO[cur.createdBy] || '')} ${fmtTime(cur.createdAt)}；最后修改：${esc(WHO[cur.updatedBy] || '')} ${fmtTime(cur.updatedAt)}</small>
+      <button type="button" class="btn block danger" id="del">删除</button>
+      <small class="hint">已经被记录用过的不能删除，只能停用。<br>创建：${esc(WHO[cur.createdBy] || '')} ${fmtTime(cur.createdAt)}；最后修改：${esc(WHO[cur.updatedBy] || '')} ${fmtTime(cur.updatedAt)}</small>
     </div>` : ''}`,
     bind() {
       $('#f').addEventListener('submit', async (e) => {
@@ -365,7 +415,7 @@ async function editView(type, idRaw) {
         try {
           const data = readForm(e.target, E.fields);
           const same = (await db.listType(type)).find((x) => x.id !== id && x.name.trim() === data.name);
-          if (same) throw new Error(`已经有叫「${data.name}」的${E.title}了`);
+          if (same) throw new Error(`已经有叫「${data.name}」的${E.noun}了`);
           await db.saveItem({ ...(cur || { type, active: true }), ...data }, await who());
           toast('已保存');
           location.hash = `#/settings/list/${type}`;
@@ -391,17 +441,20 @@ async function editView(type, idRaw) {
 
 async function ratesView() {
   const rows = (await db.listType('rate')).sort((a, b) => b.month.localeCompare(a.month));
+  const curM = monthKey();
+  const has = rows.some((r) => r.month === curM);
   return {
-    title: '每月汇率',
-    back: '#/settings',
+    title: '提交本月汇率和支出',
+    back: ['#/settings', '设置'],
     html: `
-    <p class="note">每月填一个：当月汇回中国汇款汇率的中间值，不用很精确。<br>货款按发出当月、运费按发生当月换算，换算后固定，不随以后改汇率变化。</p>
-    ${rows.length ? `<div class="card list">${rows.map((r) => `
-      <a class="row" href="#/settings/rate/${r.month}">
-        <span>${r.month}</span>
-        <span class="muted">1 巴币 = ${num2(r.rate, 4)} 元 <span class="chev">›</span></span>
-      </a>`).join('')}</div>` : '<div class="card empty">还没有汇率</div>'}
-    <a class="btn primary block" href="#/settings/rate/new">＋ 添加汇率</a>`,
+    <p class="note">每月填一个汇率：当月汇回中国汇款汇率的中间值，不用很精确。货款按发出当月、运费按发生当月换算，换算后固定。</p>
+    <a class="btn orange big" href="#/settings/rate/${has ? curM : 'new'}">${has ? `修改本月（${curM}）汇率` : `填本月（${curM}）汇率`}</a>
+    <span class="label">每月汇率</span>
+    ${rows.length ? `<div class="card rows">${rows.map((r) => `
+      <a class="row" href="#/settings/rate/${r.month}"><span>${r.month}</span><span class="right">1 巴币 = ${num2(r.rate, 4)} 元 ›</span></a>`).join('')}</div>`
+      : '<div class="card empty">还没有汇率</div>'}
+    <span class="label">本月支出</span>
+    ${later('E', '月报要用的总营业额、总支出')}`,
   };
 }
 
@@ -413,16 +466,16 @@ async function rateEditView(m) {
     { k: 'rate', label: '1 巴币 = ? 人民币', type: 'num', req: true, unit: '元', hint: '例如 1 巴币换 1.30 元，就填 1.30' },
   ];
   return {
-    title: isNew ? '添加汇率' : `${m} 汇率`,
-    back: '#/settings/rates',
+    title: cur ? `${m} 汇率` : '填汇率',
+    back: ['#/settings/rates', '汇率和支出'],
     html: `
     <form id="f" class="card form">
       ${fieldHTML(fields[0], cur?.month ?? monthKey())}
       ${fieldHTML(fields[1], cur?.rate)}
-      <div class="hint pad" id="inv"></div>
-      <button class="btn primary block" type="submit">保存</button>
+      <div class="hint" id="inv"></div>
+      <button class="btn orange big" type="submit">保存</button>
     </form>
-    ${cur ? '<div class="card form"><button type="button" class="btn danger block" id="del">删除</button></div>' : ''}`,
+    ${cur ? '<button type="button" class="btn block danger" id="del">删除这个月的汇率</button>' : ''}`,
     bind() {
       const inv = () => {
         const n = parseNum($('#f_rate').value);
@@ -461,20 +514,22 @@ async function openingView() {
   const fields = [
     { k: 'date', label: '期初日期', type: 'date', req: true, hint: '从这一天开始用本 App 记账' },
     { k: 'cny', label: '人民币账户现在余额', type: 'num', unit: '元', req: true, allowNeg: true },
-    { k: 'debt', label: '现在欠个人资金', type: 'num', unit: '元', req: true, hint: '按人民币记。没有就填 0' },
+    { k: 'debt', label: '现在个人垫资（欠个人资金）', type: 'num', unit: '元', req: true, hint: '按人民币记。没有就填 0' },
   ];
   const today = new Date();
   return {
-    title: '期初余额',
-    back: '#/settings',
+    title: '期初库存和余额',
+    back: ['#/settings', '设置'],
     html: `
+    <span class="label">期初余额</span>
     <form id="f" class="card form">
       ${fieldHTML(fields[0], cur?.date ?? `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`)}
       ${fieldHTML(fields[1], cur?.cny)}
       ${fieldHTML(fields[2], cur?.debt)}
-      <button class="btn primary block" type="submit">保存</button>
+      <button class="btn orange big" type="submit">保存</button>
     </form>
-    <p class="note">现有库存（期初库存）在流程里录入，可以从任意一步开始录（第 3 步做）。<br>供应商现在的欠款在供应商账里录入（第 5 步做）。</p>`,
+    <span class="label">期初库存</span>
+    ${later('C', '现有的货从任意一步录入（代收点库存、巴西在途、巴西库存）')}`,
     bind() {
       $('#f').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -495,14 +550,14 @@ async function remindersView() {
   const fields = REMIND_FIELDS.map((f) => ({ ...f, type: 'num', req: true }));
   return {
     title: '提醒天数',
-    back: '#/settings',
+    back: ['#/settings', '设置'],
     html: `
     <form id="f" class="card form">
       ${fields.map((f) => fieldHTML(f, cur[f.k])).join('')}
-      <button class="btn primary block" type="submit">保存</button>
+      <button class="btn orange big" type="submit">保存</button>
       <button class="btn block" type="button" id="reset">恢复默认</button>
     </form>
-    <p class="note">提醒在打开 App 时显示在首页（流程做好后生效）。锁屏推送第二期做。</p>`,
+    <p class="note">提醒显示在待处理页，首页待处理卡的数字也会算上。</p>`,
     bind() {
       $('#f').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -523,54 +578,13 @@ async function remindersView() {
   };
 }
 
-async function backupView() {
-  const [last, c] = await Promise.all([db.getKV('lastBackup'), db.counts()]);
-  const d = daysSince(last);
-  return {
-    title: '备份与恢复',
-    back: '#/settings',
-    html: `
-    <div class="card form">
-      <div class="big">${last ? `上次导出：${fmtTime(last)}（${d === 0 ? '今天' : `${d} 天前`}）` : '还没导出过备份'}</div>
-      <small class="hint">本机共有 ${c.items} 条资料、${c.log} 条修改记录</small>
-      <button type="button" class="btn primary block" id="exp">导出备份</button>
-      <small class="hint">iPhone 上会弹出分享菜单，选「存储到文件」（建议存到 iCloud 云盘里的一个固定文件夹），也可以发微信给自己。建议每周至少一次。</small>
-    </div>
-    <div class="card form">
-      <div class="big">从备份恢复</div>
-      <small class="hint warn">恢复会用备份文件<b>替换本机全部数据</b>。恢复前建议先导出一次当前数据。</small>
-      <label class="btn block filebtn">选择备份文件…<input type="file" id="imp" hidden></label>
-    </div>`,
-    bind() {
-      $('#exp').addEventListener('click', doExport);
-      $('#imp').addEventListener('change', async (e) => {
-        const file = e.target.files[0];
-        e.target.value = '';
-        if (!file) return;
-        try {
-          const data = JSON.parse(await file.text());
-          db.validateBackup(data);
-          const ok = confirm(`备份时间：${fmtTime(data.exportedAt)}\n资料 ${data.items.length} 条、修改记录 ${data.log.length} 条。\n\n确定用它替换本机全部数据？此操作不能撤销。`);
-          if (!ok) return;
-          await db.importAll(data);
-          toast('已恢复', 2500);
-          location.hash = '#/home';
-          render();
-        } catch (err) {
-          alert(`恢复失败：${err instanceof SyntaxError ? '文件内容不是有效的备份' : err.message}\n本机数据没有改动。`);
-        }
-      });
-    },
-  };
-}
-
+// ---------- 备份 ----------
 async function doExport() {
   const data = await db.exportAll();
   const d = new Date();
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
   const name = `mailatu-caigou-backup-${stamp}.json`;
-  const json = JSON.stringify(data);
-  const file = new File([json], name, { type: 'application/json' });
+  const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
   let done = false;
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try {
@@ -591,8 +605,23 @@ async function doExport() {
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
   await db.setKV('lastBackup', new Date().toISOString());
-  toast('已导出');
-  if (location.hash.startsWith('#/settings/backup')) render();
+  toast('已导出。建议存到「文件」App 的固定文件夹');
+  render();
+}
+
+async function doImport(file) {
+  try {
+    const data = JSON.parse(await file.text());
+    db.validateBackup(data);
+    const ok = confirm(`备份时间：${fmtTime(data.exportedAt)}\n资料 ${data.items.length} 条、修改记录 ${data.log.length} 条。\n\n确定用它替换本机全部数据？此操作不能撤销。建议先导出一次当前数据。`);
+    if (!ok) return;
+    await db.importAll(data);
+    toast('已恢复', 2500);
+    location.hash = '#/home';
+    render();
+  } catch (err) {
+    alert(`恢复失败：${err instanceof SyntaxError ? '文件内容不是有效的备份' : err.message}\n本机数据没有改动。`);
+  }
 }
 
 // ---------- 路由 ----------
@@ -604,14 +633,18 @@ async function render() {
     v = await fn(parts);
   } catch (err) {
     console.error(err);
-    v = { title: '出错了', back: '#/home', html: `<div class="card empty">${esc(err.message)}</div>` };
+    v = { title: '出错了', back: ['#/home', '进货物流'], html: `<div class="card empty">${esc(err.message)}</div>` };
   }
-  $('#title').textContent = v.title;
-  const back = $('#back');
-  back.hidden = !v.back;
-  if (v.back) back.setAttribute('href', v.back);
-  $('#main').innerHTML = v.html;
-  $$('#tabs a').forEach((a) => a.classList.toggle('on', a.dataset.tab === parts[0] || (parts[0] === '' && a.dataset.tab === 'home')));
+  const head = `
+    ${v.back ? `<a class="back" href="${v.back[0]}">‹ ${esc(v.back[1])}</a>` : ''}
+    <div class="head"><h1>${esc(v.title)}</h1>${v.sub ? `<div class="sub">${esc(v.sub)}</div>` : ''}</div>`;
+  $('#main').innerHTML = head + v.html;
+  document.title = `${v.title} · Mailatu 采购`;
+  const nav = $('#nav');
+  nav.hidden = !v.nav;
+  document.body.classList.toggle('has-nav', !!v.nav);
+  const tab = tabOf[parts[0]] || 'home';
+  $$('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
   v.bind?.();
   if (render.lastHash !== location.hash) window.scrollTo(0, 0);
   render.lastHash = location.hash;
@@ -651,6 +684,11 @@ async function start() {
     $('#main').innerHTML = `<div class="card empty">无法打开本机数据库：${esc(err.message)}<br>如果在无痕浏览模式，请换普通模式。</div>`;
     return;
   }
+  $('#importFile').addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (file) doImport(file);
+  });
   window.addEventListener('hashchange', render);
   await render();
   setupSW();

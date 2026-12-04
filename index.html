@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0f766e">
+  <meta name="theme-color" content="#6e5240">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Mailatu采购">
   <meta name="format-detection" content="telephone=no">
   <meta name="robots" content="noindex, nofollow">
@@ -16,19 +16,16 @@
   <link rel="icon" href="./icons/icon-192.png">
   <link rel="stylesheet" href="./css/app.css">
 </head>
-<body>
-  <header class="top">
-    <a id="back" class="back" href="#/home" hidden>‹ 返回</a>
-    <h1 id="title">Mailatu 采购</h1>
-  </header>
+<body class="has-nav">
   <button id="update" class="update" type="button" hidden>有新版本，点这里更新</button>
   <main id="main"><div class="card empty">加载中…</div></main>
-  <nav id="tabs" class="tabs">
-    <a href="#/home" data-tab="home"><span class="ic">⌂</span>首页</a>
-    <a href="#/flow" data-tab="flow"><span class="ic">✎</span>记录</a>
-    <a href="#/ledger" data-tab="ledger"><span class="ic">¥</span>供应商账</a>
-    <a href="#/settings" data-tab="settings"><span class="ic">⚙</span>设置</a>
+  <nav id="nav" class="nav">
+    <a href="#/home" data-tab="home">进货物流</a>
+    <a href="#/china" data-tab="china">中国货</a>
+    <a href="#/brazil" data-tab="brazil">巴西店铺</a>
+    <a href="#/settings" data-tab="settings">设置</a>
   </nav>
+  <input type="file" id="importFile" hidden>
   <div id="toast" class="toast"></div>
   <script type="module" src="./js/app.js"></script>
 </body>
