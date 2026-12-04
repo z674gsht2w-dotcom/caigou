@@ -1,6 +1,6 @@
 import * as db from './db.js';
 
-const VERSION = '0.2.1';
+const VERSION = '0.2.2';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -280,9 +280,9 @@ views.home = async () => {
       ${stat('#/collect', '代收点', `${st.collect.toCheck} 单待核对`, `已入库 ${st.collect.stockPcs} 件`)}
       ${stat('#/transit', '巴西在途', `${st.transit.batches} 批`, `${st.transit.pcs} 件在路上`)}
       ${stat('#/arrival', '巴西到货', `${st.arrival.toCheck} 批待核对`, `巴西库存 ${st.arrival.stockPcs} 件`)}
-      ${stat('#/pending', '待处理', `${pendingCount} 件事`, `少货 ${st.shortages} · 提醒 ${tips.length}`, 'cream')}
+      ${stat('#/pending', '待处理', `${pendingCount} 件事`, `少货 ${st.shortages} · 提醒 ${tips.length}`, 'wide')}
     </div>
-    <a class="card cream acct" href="#/acct/cny">
+    <a class="card acct" href="#/acct/cny">
       <span class="label">采购账户 · 人民币余额 ›</span>
       <span class="acct-n">${acct.hasOpening ? fmtCNY(acct.cny) : '—'}</span>
       <div class="kv"><span>个人垫资（还欠）</span><span>${acct.hasOpening ? fmtCNY(acct.debt) : '—'}</span></div>
@@ -306,7 +306,7 @@ views.acct = async (parts) => {
     sub: '采购资金（只记数字）',
     back: ['#/home', '进货物流'],
     html: `
-    <div class="card cream">
+    <div class="card">
       <span class="label">人民币余额</span>
       <span class="acct-n">${fmtCNY(acct.cny)}</span>
       <div class="kv"><span>个人垫资（还欠）</span><span>${fmtCNY(acct.debt)}</span></div>
