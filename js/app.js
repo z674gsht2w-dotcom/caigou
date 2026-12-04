@@ -1,7 +1,7 @@
 import * as db from './db.js';
 import * as F from './flow.js';
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -487,7 +487,15 @@ function bindChips(root = document) {
     if (!b) return;
     $$('.chip', g).forEach((x) => x.classList.toggle('on', x === b));
     g.querySelector('input').value = b.dataset.v;
+    g.dispatchEvent(new CustomEvent('chipchange', { detail: b.dataset.v }));
   }));
+}
+
+function setChip(name, value) {
+  const g = $(`[data-group="${name}"]`);
+  if (!g) return;
+  $$('.chip', g).forEach((x) => x.classList.toggle('on', x.dataset.v === value));
+  g.querySelector('input').value = value ?? '';
 }
 
 function qtyGrid(cats, vals = {}, prefix = 'q_', disabled = false) {
@@ -636,7 +644,7 @@ views.collect = async () => {
     return `
     <div class="item">
       <a class="item-title" href="#/order/view/${encodeURIComponent(o.id)}">
-        <span>${esc(nameOf(f, o.supplierId))} · 代收点 ${esc(nameOf(f, o.pointId))}</span><span class="tag orange">待核对</span></a>
+        <span>${esc(nameOf(f, o.supplierId))} ➡️ 代收点 ${esc(nameOf(f, o.pointId))}</span><span class="tag orange">待核对</span></a>
       <div class="item-sub">订单：${esc(qtyText(f, o.qty))}${o.tracking ? ` · ${esc(o.tracking)}` : ''}</div>
       <div class="btns">
         <button type="button" class="btn orange" data-ok="${esc(o.id)}">已确认数量</button>
@@ -694,24 +702,318 @@ views.collect = async () => {
   };
 };
 
+// ---------- 代收点发货（发往巴西）----------
 views.sendout = async (parts) => {
+  if (parts[1] === 'opening') return shipFormView({ opening: true });
+  return shipFormView({ pointId: decodeURIComponent(parts[1] || '') });
+};
+
+views.ship = async (parts) => {
+  const id = decodeURIComponent(parts[2] || '');
+  if (parts[1] === 'edit') return shipFormView({ shipId: id });
+  return shipView(id);
+};
+
+const freightText = (fr) => {
+  if (fr.pending) return '待定';
+  return `${fr.estimate ? '预计 ' : ''}${fmtMoney(fr.amount, fr.currency)}`;
+};
+
+async function shipFormView({ pointId, shipId, opening }) {
   const f = await F.loadFlow();
-  const pid = decodeURIComponent(parts[1] || '');
-  const p = f.byId[pid];
-  if (!p) throw new Error('这个代收点不存在了');
-  const stock = F.pointStock(f)[pid] || {};
-  return {
-    title: '发往巴西',
-    sub: `从代收点 ${p.name} 发出`,
-    back: ['#/collect', '代收点'],
-    html: `
+  const cur = shipId ? f.byId[shipId] : null;
+  if (shipId && !cur) throw new Error('这批货不存在了');
+  const isOpening = cur ? !!cur.opening : !!opening;
+  const pid = cur?.pointId ?? pointId;
+  const p = pid ? f.byId[pid] : null;
+  if (!isOpening && !p) throw new Error('这个代收点不存在了');
+  const stock = isOpening ? null : (F.pointStock(f, cur?.id)[pid] || {});
+  const chans = f.channels.filter((c) => c.active !== false || c.id === cur?.channelId).sort(byCreated);
+  const cats = sortedCats(f).filter((c) => (isOpening ? c.active !== false : stock[c.id] > 0) || cur?.qty?.[c.id]);
+  const locked = cur?.status === 'done';
+  const pts = f.points.filter((x) => x.active !== false || x.id === pid).sort(byCreated);
+  const back = cur ? [`#/ship/view/${encodeURIComponent(cur.id)}`, '这批货'] : isOpening ? ['#/settings/opening', '期初库存和余额'] : ['#/collect', '代收点'];
+  const stockCard = isOpening ? '' : `
     <div class="card">
-      <span class="item-title">代收点 ${esc(p.name)} · 现有库存</span>
+      <span class="item-title">代收点 ${esc(p.name)} · 现有库存${cur ? '（不算这批）' : ''}</span>
       ${sortedCats(f).filter((c) => stock[c.id]).map((c) => `<div class="kv"><span>${esc(c.name)}</span><span>${stock[c.id]} 件</span></div>`).join('') || '<span class="muted">没有库存</span>'}
-    </div>
-    ${later('C', '选渠道、填件数和公斤数、确认发出')}`,
+    </div>`;
+  if (!isOpening && !cur && !cats.length) {
+    return { title: '发往巴西', sub: `从代收点 ${p.name} 发出`, back, html: `${stockCard}<div class="card empty">这个代收点现在没有库存可以发</div>` };
+  }
+  if (!chans.length) {
+    return { title: '发往巴西', back, html: '<div class="card empty">先在设置里添加发货渠道</div><a class="btn orange big" href="#/settings/list/channel">去添加</a>' };
+  }
+  const ch0 = cur ? f.byId[cur.channelId] : null;
+  return {
+    title: cur ? '修改这批货' : isOpening ? '期初：巴西在途' : '发往巴西',
+    sub: isOpening ? '已经在路上的货' : `从代收点 ${p.name} 发出`,
+    back,
+    html: `
+    ${stockCard}
+    <form id="f" class="form">
+      ${isOpening ? `<span class="label">从哪个代收点发出</span>${chipGroup('pointId', pts.map((x) => [x.id, x.name]), pid ?? (pts.length === 1 ? pts[0].id : ''))}` : ''}
+      <span class="label">发往巴西的渠道</span>
+      ${chipGroup('channelId', chans.map((c) => [c.id, c.name]), cur?.channelId ?? '')}
+      <small class="hint" id="billHint">${ch0 ? esc(billHint(cur.billing)) : ''}</small>
+      <span class="label">这次发走多少件（留空表示不发）</span>
+      ${qtyGrid(cats, cur?.qty, 'q_', locked)}
+      ${locked ? '<small class="hint warn">这批已到货，件数不能再改。要改先在详情里“撤回到货核对”。</small>' : ''}
+      <div class="grid2">
+        <label class="field">发出日期<input type="date" name="date" value="${esc(cur?.date ?? today())}"></label>
+        <label class="field">公斤数<input name="kg" inputmode="decimal" autocomplete="off" value="${cur?.kg ?? ''}"></label>
+      </div>
+      <div class="grid2">
+        <label class="field">每公斤金额<input name="pricePerKg" inputmode="decimal" autocomplete="off" value="${cur?.pricePerKg ?? ''}"></label>
+        <div class="field">币种${chipGroup('currency', [['BRL', '巴币 R$'], ['CNY', '人民币 ¥']], cur?.currency ?? 'BRL')}</div>
+      </div>
+      <div class="kv"><span id="frLabel">运费（公斤 × 每公斤金额）</span><span id="fr" style="font-size:18px">待定</span></div>
+      <label class="field">单号 / 航班号<input name="tracking" autocomplete="off" value="${esc(cur?.tracking ?? '')}"></label>
+      <span class="hint">公斤数和运费可以先空着以后补，补之前成本显示“待定”。</span>
+      <button class="btn orange big" type="submit">${cur ? '保存修改' : isOpening ? '保存期初在途' : '确认发出，进入巴西在途'}</button>
+    </form>`,
+    bind() {
+      bindChips();
+      const form = $('#f');
+      const calc = () => {
+        const kg = parseNum(form.kg.value);
+        const pr = parseNum(form.pricePerKg.value);
+        const cur2 = form.currency.value;
+        const ch = f.byId[form.channelId.value];
+        const arrived = (cur && cur.channelId === form.channelId.value ? cur.billing : billingOf(ch)) === 'arrived';
+        $('#frLabel').textContent = arrived ? '运费（按到达重量付，先按全部算）' : '运费（公斤 × 每公斤金额）';
+        $('#fr').textContent = kg > 0 && pr > 0 ? fmtMoney(Math.round(kg * pr * 100) / 100, cur2) : '待定';
+      };
+      $('[data-group="channelId"]').addEventListener('chipchange', (e) => {
+        const ch = f.byId[e.detail];
+        $('#billHint').textContent = billHint(billingOf(ch));
+        if (!cur || !form.pricePerKg.value) {
+          form.pricePerKg.value = ch?.pricePerKg ?? '';
+          setChip('currency', ch?.currency || 'BRL');
+        }
+        calc();
+      });
+      $('[data-group="currency"]').addEventListener('chipchange', calc);
+      form.kg.addEventListener('input', calc);
+      form.pricePerKg.addEventListener('input', calc);
+      calc();
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const channelId = form.channelId.value;
+          if (!channelId) throw new Error('请选渠道');
+          const pointId2 = isOpening ? form.pointId.value : pid;
+          if (!pointId2) throw new Error('请选从哪个代收点发出');
+          const qty = locked ? cur.qty : readQty(form, cats);
+          if (!F.sumQty(qty)) throw new Error('至少填一个大类的件数');
+          if (!isOpening && !locked) {
+            for (const c of cats) if ((qty[c.id] || 0) > (stock[c.id] || 0)) throw new Error(`「${c.name}」代收点只有 ${stock[c.id] || 0} 件，不能发 ${qty[c.id]} 件`);
+          }
+          const kg = parseNum(form.kg.value);
+          const pricePerKg = parseNum(form.pricePerKg.value);
+          if (Number.isNaN(kg) || (kg != null && kg <= 0)) throw new Error('公斤数不对');
+          if (Number.isNaN(pricePerKg) || (pricePerKg != null && pricePerKg < 0)) throw new Error('每公斤金额不对');
+          const date = form.date.value;
+          if (!date) throw new Error('请填发出日期');
+          const ch = f.byId[channelId];
+          const data = {
+            pointId: pointId2, channelId, qty, date, kg, pricePerKg, currency: form.currency.value || 'BRL',
+            tracking: form.tracking.value.trim(),
+            billing: cur && cur.channelId === channelId ? cur.billing : billingOf(ch),
+          };
+          const saved = await db.saveItem(cur ? { ...cur, ...data } : { type: 'shipment', status: 'transit', opening: isOpening || undefined, ...data }, await who());
+          toast(cur ? '已保存修改' : '已发出，进入巴西在途');
+          location.hash = cur ? `#/ship/view/${encodeURIComponent(saved.id)}` : '#/transit';
+        } catch (err) { alert(err.message); }
+      });
+    },
+  };
+}
+
+const billHint = (billing) => (billing === 'arrived'
+  ? '按到达重量付：只付到达那部分的运费，全丢不付运费；丢的件损失货款'
+  : '按发出重量全付：丢了也照付运费；丢的件损失货款和分摊的运费');
+
+// ---------- 巴西在途 ----------
+views.transit = async () => {
+  const f = await F.loadFlow();
+  const list = f.shipments.filter((s) => s.status === 'transit').sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  const card = (s) => {
+    const fr = F.shipmentFreight(s, f);
+    return `
+    <div class="item">
+      <a class="item-title" href="#/ship/view/${encodeURIComponent(s.id)}">
+        <span>${esc(nameOf(f, s.channelId))}${s.opening ? ' <span class="tag">期初</span>' : ''}</span><span class="tag">运输中</span></a>
+      <div class="item-sub">${esc(qtyText(f, s.qty))} · 来自代收点 ${esc(nameOf(f, s.pointId))}</div>
+      <div class="trow"><span class="tno">${s.tracking ? esc(s.tracking) : '还没填单号'} · ${s.kg != null ? `${s.kg} 公斤` : '公斤待填'}</span>
+        <span class="tbtns">${s.tracking ? `<button type="button" class="btn" data-copyno="${esc(s.tracking)}">复制</button>`
+          : `<a class="btn" href="#/ship/edit/${encodeURIComponent(s.id)}">补填</a>`}
+        <button type="button" class="btn orange" data-reach="${esc(s.id)}">到巴西了</button></span></div>
+      <div class="hint">${s.date} 发出 · 运费 ${esc(freightText(fr))}</div>
+    </div>`;
+  };
+  return {
+    title: '巴西在途',
+    sub: '到了就点“到巴西了”去核对',
+    back: ['#/home', '进货物流'],
+    html: `${list.length ? list.map(card).join('') : '<div class="card empty">没有在路上的货</div>'}
+      <span class="hint">发货时选渠道、填单号和公斤数（在 代收点 → 点代收点名字）</span>`,
+    bind() {
+      bindTrackingButtons();
+      $$('[data-reach]').forEach((b) => b.addEventListener('click', async () => {
+        const s = f.byId[b.dataset.reach];
+        await db.saveItem({ ...s, status: 'check', reachedAt: nowISO() }, await who());
+        toast('去“巴西到货”核对数量');
+        render();
+      }));
+    },
   };
 };
+
+// ---------- 巴西到货核对 ----------
+views.arrival = async () => {
+  const f = await F.loadFlow();
+  const list = f.shipments.filter((s) => s.status === 'check').sort((a, b) => (a.reachedAt || '').localeCompare(b.reachedAt || ''));
+  const bstock = F.brazilStock(f);
+  const card = (s) => {
+    const cats = sortedCats(f).filter((c) => s.qty[c.id]);
+    const sid = esc(s.id);
+    return `
+    <div class="item">
+      <a class="item-title" href="#/ship/view/${encodeURIComponent(s.id)}"><span>${esc(nameOf(f, s.channelId))}${s.tracking ? ` ${esc(s.tracking)}` : ''} · 来自代收点 ${esc(nameOf(f, s.pointId))}</span></a>
+      <div class="item-sub">发出：${esc(qtyText(f, s.qty))}</div>
+      <button type="button" class="btn orange big block" data-all="${sid}">全部到达</button>
+      <div class="btns">
+        <button type="button" class="btn" data-lostopen="${sid}">部分丢失</button>
+        <button type="button" class="btn" data-alllost="${sid}">全部丢失</button>
+      </div>
+      <form class="form" data-lost="${sid}" hidden>
+        <span class="label">丢了几件？</span>
+        ${qtyGrid(cats, {}, 'l_')}
+        <button class="btn orange" type="submit">确认，其余入巴西库存</button>
+      </form>
+      <span class="hint">${esc(billHint(s.billing))}</span>
+    </div>`;
+  };
+  const arrive = async (s, lost) => {
+    const received = F.subQty(s.qty, lost);
+    await db.saveItem({ ...s, status: 'done', arrivedAt: nowISO(), arrivedDate: today(), received, lost }, await who());
+    toast(F.sumQty(received) ? `${F.sumQty(received)} 件已入巴西库存` : '已记为全部丢失');
+    render();
+  };
+  return {
+    title: '巴西到货核对',
+    sub: '到了多少就入库多少，同时结算成本',
+    back: ['#/home', '进货物流'],
+    html: `
+    ${list.length ? list.map(card).join('') : '<div class="card empty">没有待核对的到货</div>'}
+    <span class="label">巴西库存 · 共 ${F.sumQty(bstock)} 件</span>
+    <div class="card">${sortedCats(f).filter((c) => bstock[c.id]).map((c) => `<div class="kv"><span>${esc(c.name)}</span><span>${bstock[c.id]} 件</span></div>`).join('') || '<span class="muted">还没有</span>'}</div>`,
+    bind() {
+      $$('[data-all]').forEach((b) => b.addEventListener('click', () => arrive(f.byId[b.dataset.all], {})));
+      $$('[data-alllost]').forEach((b) => b.addEventListener('click', () => {
+        const s = f.byId[b.dataset.alllost];
+        if (!confirm(`这批 ${F.sumQty(s.qty)} 件全部丢失？损失算自己的。`)) return;
+        arrive(s, { ...s.qty });
+      }));
+      $$('[data-lostopen]').forEach((b) => b.addEventListener('click', () => {
+        const form = $(`[data-lost="${CSS.escape(b.dataset.lostopen)}"]`);
+        form.hidden = !form.hidden;
+      }));
+      $$('[data-lost]').forEach((form) => form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        try {
+          const s = f.byId[form.dataset.lost];
+          const cats = sortedCats(f).filter((c) => s.qty[c.id]);
+          const lost = readQty(form, cats, 'l_');
+          if (!F.sumQty(lost)) throw new Error('请填丢了几件');
+          for (const c of cats) if ((lost[c.id] || 0) > s.qty[c.id]) throw new Error(`「${c.name}」丢的不能比发出的 ${s.qty[c.id]} 件多`);
+          arrive(s, lost);
+        } catch (err) { alert(err.message); }
+      }));
+    },
+  };
+};
+
+// ---------- 一批货的详情 ----------
+async function shipView(id) {
+  const f = await F.loadFlow();
+  const s = f.byId[id];
+  if (!s || s.type !== 'shipment') throw new Error('这批货不存在了');
+  const fr = F.shipmentFreight(s, f);
+  const { alloc } = F.pointLots(f);
+  const srcs = {};
+  for (const a of alloc[s.id] || []) addTo(srcs, a.src, a.cat, a.n);
+  const logs = (await db.logsFor([s.id])).sort((a, b) => b.at.localeCompare(a.at) || b.seq - a.seq);
+  const kv = (k, v) => `<div class="kv"><span>${k}</span><span>${v}</span></div>`;
+  const srcLabel = (sid) => {
+    const x = f.byId[sid];
+    if (!x) return '（已删除）';
+    if (x.type === 'openStock') return `期初库存 ${x.date || ''}`;
+    return `${nameOf(f, x.supplierId)} ${x.tracking || ''}`;
+  };
+  const back = { transit: ['#/transit', '巴西在途'], check: ['#/arrival', '巴西到货'], done: ['#/arrival', '巴西到货'] }[s.status];
+  return {
+    title: `${nameOf(f, s.channelId)} 这批货`,
+    sub: `${F.SHIP_STATUS[s.status]}${s.opening ? ' · 期初录入' : ''}`,
+    back,
+    html: `
+    <div class="card">
+      ${kv('渠道', `${esc(nameOf(f, s.channelId))}`)}
+      ${kv('运费算法', BILLING[s.billing] || '')}
+      ${kv('来自代收点', esc(nameOf(f, s.pointId)))}
+      ${kv('发出日期', esc(s.date))}
+      ${kv('发出件数', esc(qtyText(f, s.qty)))}
+      ${s.status === 'done' ? kv('到达入库', esc(qtyText(f, s.received))) : ''}
+      ${s.status === 'done' && F.sumQty(s.lost) ? kv('丢失', esc(qtyText(f, s.lost))) : ''}
+      ${kv('公斤数', s.kg != null ? `${s.kg} 公斤` : '待填')}
+      ${s.status === 'done' && s.billing === 'arrived' && fr.chargedKg != null ? kv('按到达计费重量', `${fr.chargedKg} 公斤`) : ''}
+      ${kv('每公斤金额', s.pricePerKg != null ? fmtMoney(s.pricePerKg, s.currency) : '待填')}
+      ${kv('运费', esc(freightText(fr)))}
+      ${kv('单号 / 航班号', s.tracking ? esc(s.tracking) : '还没填')}
+      ${s.arrivedAt ? kv('到货核对', fmtTime(s.arrivedAt)) : ''}
+    </div>
+    ${Object.keys(srcs).length ? `<span class="label">这批货来自（先到先走）</span>
+      <div class="card">${Object.entries(srcs).map(([sid, q]) => kv(esc(srcLabel(sid)), esc(qtyText(f, q)))).join('')}</div>` : ''}
+    <div class="btns">
+      <a class="btn" href="#/ship/edit/${encodeURIComponent(s.id)}">${s.status === 'done' ? '补填运费/单号' : '修改'}</a>
+      ${s.status === 'transit' ? '<button type="button" class="btn orange" id="reach">到巴西了</button>' : ''}
+      ${s.status === 'check' ? '<button type="button" class="btn" id="unreach">撤回“到巴西了”</button>' : ''}
+      ${s.status === 'done' ? '<button type="button" class="btn" id="unarrive">撤回到货核对</button>' : ''}
+    </div>
+    ${s.status === 'transit' ? '<button type="button" class="btn block danger" id="del">删除这批货（货回到代收点库存）</button>' : ''}
+    <span class="label">修改记录</span>
+    <div class="card">${logs.map((l) => `<div class="hint">${esc(describeLog(l, f))}</div>`).join('') || '<span class="muted">没有记录</span>'}</div>`,
+    async bind() {
+      bindTrackingButtons();
+      const w = await who();
+      $('#reach')?.addEventListener('click', async () => {
+        await db.saveItem({ ...s, status: 'check', reachedAt: nowISO() }, w);
+        toast('去巴西到货核对'); render();
+      });
+      $('#unreach')?.addEventListener('click', async () => {
+        if (!confirm('撤回，这批回到“巴西在途”？')) return;
+        await db.saveItem({ ...s, status: 'transit', reachedAt: null }, w);
+        toast('已撤回'); render();
+      });
+      $('#unarrive')?.addEventListener('click', async () => {
+        if (!confirm('撤回到货核对？这批从巴西库存里去掉，回到“待核对”。')) return;
+        await db.saveItem({ ...s, status: 'check', arrivedAt: null, arrivedDate: null, received: null, lost: null }, w);
+        toast('已撤回'); render();
+      });
+      $('#del')?.addEventListener('click', async () => {
+        if (!confirm('删除这批货？货会回到代收点库存（修改记录会保留）。')) return;
+        await db.saveMany([], [s.id], w);
+        toast('已删除');
+        location.hash = '#/transit';
+      });
+    },
+  };
+}
+
+function addTo(obj, key, cat, n) {
+  F.addQty(obj[key] ||= {}, { [cat]: n });
+}
 
 // ---------- 订单详情：状态、撤回、修改记录 ----------
 const SHORT_STATUS = { open: '待处理', resent: '已补发', refunded: '已退款' };
@@ -719,8 +1021,12 @@ const REFUND_METHOD = { account: '退回人民币账户', credit: '挂在供应�
 
 function describeLog(l, f) {
   const head = `${WHO[l.who] || ''} ${fmtTime(l.at)}`;
-  const kind = l.type === 'shortage' ? '少货' : '订单';
-  if (l.action === 'add') return `${head} 新建${kind}${l.type === 'shortage' ? `：少收 ${qtyText(f, l.after?.qty)}` : ''}`;
+  const kind = { shortage: '少货', shipment: '发货批次', openStock: '期初库存' }[l.type] || '订单';
+  if (l.action === 'add') {
+    const extra = l.type === 'shortage' ? `：少收 ${qtyText(f, l.after?.qty)}`
+      : l.type === 'shipment' ? `：${nameOf(f, l.after?.channelId)} ${qtyText(f, l.after?.qty)}` : '';
+    return `${head} 新建${kind}${extra}`;
+  }
   if (l.action === 'delete') return `${head} 删除${kind}`;
   const b = l.before || {};
   const a = l.after || {};
@@ -729,8 +1035,13 @@ function describeLog(l, f) {
   if (b.supplierId !== a.supplierId) ch.push(`供应商 ${nameOf(f, b.supplierId)} → ${nameOf(f, a.supplierId)}`);
   if (b.pointId !== a.pointId) ch.push(`代收点 ${nameOf(f, b.pointId)} → ${nameOf(f, a.pointId)}`);
   if (b.date !== a.date) ch.push(`日期 ${b.date || '空'} → ${a.date || '空'}`);
+  if (b.channelId !== a.channelId) ch.push(`渠道 ${nameOf(f, b.channelId)} → ${nameOf(f, a.channelId)}`);
+  if ((b.kg ?? null) !== (a.kg ?? null)) ch.push(`公斤 ${b.kg ?? '空'} → ${a.kg ?? '空'}`);
+  if ((b.pricePerKg ?? null) !== (a.pricePerKg ?? null) || (b.currency && b.currency !== a.currency)) {
+    ch.push(`每公斤 ${b.pricePerKg != null ? fmtMoney(b.pricePerKg, b.currency) : '空'} → ${a.pricePerKg != null ? fmtMoney(a.pricePerKg, a.currency) : '空'}`);
+  }
   if (b.status !== a.status) {
-    const lab = l.type === 'shortage' ? SHORT_STATUS : F.STATUS;
+    const lab = l.type === 'shortage' ? SHORT_STATUS : l.type === 'shipment' ? F.SHIP_STATUS : F.STATUS;
     ch.push(`状态 ${lab[b.status] || b.status} → ${lab[a.status] || a.status}`);
   }
   const qtyDiff = (key, label) => {
@@ -742,8 +1053,9 @@ function describeLog(l, f) {
     }
   };
   qtyDiff('qty', '');
-  if (!b.received && a.received) ch.push(`实收入库 ${qtyText(f, a.received)}`);
+  if (!b.received && a.received) ch.push(`${l.type === 'shipment' ? '到达入库' : '实收入库'} ${qtyText(f, a.received)}`);
   else qtyDiff('received', '实收');
+  if (!F.sumQty(b.lost) && F.sumQty(a.lost)) ch.push(`丢失 ${qtyText(f, a.lost)}`);
   if (a.resolution && JSON.stringify(a.resolution) !== JSON.stringify(b.resolution)) {
     ch.push(a.resolution.kind === 'resend' ? `补发 单号 ${a.resolution.tracking || '空'}` : `退款 ${fmtCNY(a.resolution.amount)}（${REFUND_METHOD[a.resolution.method]}）`);
   }
@@ -801,6 +1113,10 @@ async function orderView(idRaw) {
       });
       $('#uncheck')?.addEventListener('click', async () => {
         if (s && s.status !== 'open') return alert('这单的少货已经处理过（补发或退款）。请先到 待处理 → 已处理 里撤销那次处理，再撤回核对。');
+        const { alloc } = F.pointLots(f);
+        if (Object.values(alloc).some((arr) => arr.some((x) => x.src === o.id))) {
+          return alert('这单的货已经有一部分发往巴西了，不能撤回核对。要改的话，先删除或修改那批发货。');
+        }
         if (!confirm('撤回核对，这单回到“待核对”，入库的件从代收点库存里去掉？')) return;
         await db.saveMany([{ ...o, status: 'check', checkedAt: null, received: null, shortageId: null }], s ? [s.id] : [], w);
         toast('已撤回'); render();
@@ -817,8 +1133,6 @@ async function orderView(idRaw) {
   };
 }
 
-views.transit = async () => ({ title: '巴西在途', sub: '到了就点“到巴西了”去核对', back: ['#/home', '进货物流'], html: later('C', '巴西在途') });
-views.arrival = async () => ({ title: '巴西到货核对', sub: '核对实收数量', back: ['#/home', '进货物流'], html: later('C', '巴西到货核对') });
 
 views.pending = async () => {
   const [tips, f] = await Promise.all([reminders(), F.loadFlow()]);
@@ -942,6 +1256,7 @@ views.settings = async (parts) => {
   if (sub === 'rates') return ratesView();
   if (sub === 'rate') return rateEditView(parts[2]);
   if (sub === 'opening') return openingView();
+  if (sub === 'openstock') return openStockView(parts[2]);
   if (sub === 'reminders') return remindersView();
   if (sub === 'money') {
     return {
@@ -1168,7 +1483,14 @@ async function rateEditView(m) {
 }
 
 async function openingView() {
-  const cur = await db.getKV('opening');
+  const [cur, f] = await Promise.all([db.getKV('opening'), F.loadFlow()]);
+  const openList = [
+    ...f.openStocks.slice().sort(byCreated).map((s) => `
+      <div class="row"><span>${s.stage === 'point' ? `代收点 ${esc(nameOf(f, s.pointId))}` : '巴西库存'} · ${esc(qtyText(f, s.qty))}<br><small class="hint">${esc(s.date || '')}${s.note ? ` · ${esc(s.note)}` : ''}</small></span>
+        <button type="button" class="btn danger" data-delopen="${esc(s.id)}">删除</button></div>`),
+    ...f.shipments.filter((s) => s.opening).sort(byCreated).map((s) => `
+      <a class="row" href="#/ship/view/${encodeURIComponent(s.id)}"><span>巴西在途 · ${esc(nameOf(f, s.channelId))} · ${esc(qtyText(f, s.qty))}<br><small class="hint">${esc(s.date || '')} · ${F.SHIP_STATUS[s.status]}</small></span><span class="right">›</span></a>`),
+  ];
   const fields = [
     { k: 'date', label: '期初日期', type: 'date', req: true, hint: '从这一天开始用本 App 记账' },
     { k: 'cny', label: '人民币账户现在余额', type: 'num', unit: '元', req: true, allowNeg: true },
@@ -1187,7 +1509,13 @@ async function openingView() {
       <button class="btn orange big" type="submit">保存</button>
     </form>
     <span class="label">期初库存</span>
-    ${later('C', '现有的货从任意一步录入（代收点库存、巴西在途、巴西库存）')}`,
+    <p class="note">现有的货可以从任意一步录入。录了以后，它们就跟着正常流程往下走。</p>
+    <div class="btns">
+      <a class="btn" href="#/settings/openstock/point">＋ 代收点库存</a>
+      <a class="btn" href="#/sendout/opening">＋ 巴西在途</a>
+      <a class="btn" href="#/settings/openstock/brazil">＋ 巴西库存</a>
+    </div>
+    ${openList.length ? `<div class="card rows">${openList.join('')}</div>` : ''}`,
     bind() {
       $('#f').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -1197,6 +1525,61 @@ async function openingView() {
           await db.setKV('opening', { ...d, updatedAt: new Date().toISOString(), updatedBy: w });
           toast('已保存');
           location.hash = '#/settings';
+        } catch (err) { alert(err.message); }
+      });
+      $$('[data-delopen]').forEach((b) => b.addEventListener('click', async () => {
+        const s = f.byId[b.dataset.delopen];
+        if (s.stage === 'point') {
+          const { alloc } = F.pointLots(f);
+          if (Object.values(alloc).some((arr) => arr.some((x) => x.src === s.id))) {
+            return alert('这批期初库存已经有货发往巴西了，不能删除。');
+          }
+        }
+        if (!confirm('删除这条期初库存？')) return;
+        await db.saveMany([], [s.id], await who());
+        toast('已删除');
+        render();
+      }));
+    },
+  };
+}
+
+// 期初库存：代收点库存 / 巴西库存
+async function openStockView(stage) {
+  if (!['point', 'brazil'].includes(stage)) throw new Error('页面不存在');
+  const [f, opening] = await Promise.all([F.loadFlow(), db.getKV('opening')]);
+  const pts = f.points.filter((x) => x.active !== false).sort(byCreated);
+  const cats = sortedCats(f).filter((c) => c.active !== false);
+  if (stage === 'point' && !pts.length) {
+    return { title: '期初：代收点库存', back: ['#/settings/opening', '期初库存和余额'], html: '<div class="card empty">先在设置里添加代收点</div>' };
+  }
+  return {
+    title: stage === 'point' ? '期初：代收点库存' : '期初：巴西库存',
+    sub: stage === 'point' ? '现在已经在代收点的货' : '现在已经在巴西的货',
+    back: ['#/settings/opening', '期初库存和余额'],
+    html: `
+    <form id="f" class="form">
+      ${stage === 'point' ? `<span class="label">在哪个代收点</span>${chipGroup('pointId', pts.map((x) => [x.id, x.name]), pts.length === 1 ? pts[0].id : '')}` : ''}
+      <span class="label">各大类件数（没有的留空）</span>
+      ${qtyGrid(cats, {}, 'q_')}
+      <label class="field">日期<input type="date" name="date" value="${esc(opening?.date ?? today())}"></label>
+      <label class="field">备注<input name="note" autocomplete="off"></label>
+      <span class="hint">这批货的成本在 D 部分可以补填。</span>
+      <button class="btn orange big" type="submit">保存</button>
+    </form>`,
+    bind() {
+      bindChips();
+      $('#f').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const form = e.target;
+          const pointId = stage === 'point' ? form.pointId.value : undefined;
+          if (stage === 'point' && !pointId) throw new Error('请选代收点');
+          const qty = readQty(form, cats);
+          if (!F.sumQty(qty)) throw new Error('至少填一个大类的件数');
+          await db.saveItem({ type: 'openStock', stage, pointId, qty, date: form.date.value || today(), note: form.note.value.trim() }, await who());
+          toast('已保存');
+          location.hash = '#/settings/opening';
         } catch (err) { alert(err.message); }
       });
     },

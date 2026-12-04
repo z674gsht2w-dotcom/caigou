@@ -13,6 +13,8 @@ export async function loadFlow() {
     items,
     orders: by('order'),
     shortages: by('shortage'),
+    shipments: by('shipment'),
+    openStocks: by('openStock'),
     suppliers: by('supplier'),
     points: by('point'),
     categories: by('category'),
@@ -20,6 +22,8 @@ export async function loadFlow() {
     byId: Object.fromEntries(items.map((x) => [x.id, x])),
   };
 }
+
+export const SHIP_STATUS = { transit: '运往巴西', check: '到了待核对', done: '已到货' };
 
 export const sumQty = (q) => Object.values(q || {}).reduce((s, n) => s + (n || 0), 0);
 
@@ -33,27 +37,99 @@ export function addQty(target, q, sign = 1) {
 
 export const subQty = (a, b) => addQty({ ...(a || {}) }, b, -1);
 
-// 各代收点库存 {pointId: {大类id: 件数}}（C 部分会减去发往巴西的）
-export function pointStock(f) {
-  const st = {};
+// ---------- 代收点库存：按“先到先走”扣减 ----------
+// 入库的每一单（和期初库存）是一“批”；发往巴西时从最早入库的批开始扣。
+// 返回 { lots: {pointId: [{src, at, qty(剩余)}]}, alloc: {shipmentId: [{src, cat, n}]}, over: {pointId: {cat: 多发的件数}} }
+export function pointLots(f) {
+  const lots = {};
   for (const o of f.orders) {
     if (o.status !== 'done') continue;
-    addQty(st[o.pointId] ||= {}, o.received || o.qty);
+    (lots[o.pointId] ||= []).push({ src: o.id, at: o.checkedAt || o.date || '', qty: { ...(o.received || o.qty) } });
   }
+  for (const s of f.openStocks) {
+    if (s.stage !== 'point') continue;
+    (lots[s.pointId] ||= []).push({ src: s.id, at: s.date || '', qty: { ...s.qty } });
+  }
+  for (const arr of Object.values(lots)) arr.sort((a, b) => a.at.localeCompare(b.at));
+  const alloc = {};
+  const over = {};
+  const ships = f.shipments.filter((s) => !s.opening)
+    .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.createdAt || '').localeCompare(b.createdAt || ''));
+  for (const sh of ships) {
+    const need = { ...sh.qty };
+    alloc[sh.id] = [];
+    for (const lot of lots[sh.pointId] || []) {
+      for (const cat of Object.keys(need)) {
+        const take = Math.min(lot.qty[cat] || 0, need[cat]);
+        if (take > 0) {
+          lot.qty[cat] -= take;
+          need[cat] -= take;
+          alloc[sh.id].push({ src: lot.src, cat, n: take });
+        }
+      }
+    }
+    for (const [cat, n] of Object.entries(need)) if (n > 0) addQty(over[sh.pointId] ||= {}, { [cat]: n });
+  }
+  return { lots, alloc, over };
+}
+
+// 各代收点库存 {pointId: {大类id: 件数}}
+export function pointStock(f, excludeShipmentId = null) {
+  const g = excludeShipmentId ? { ...f, shipments: f.shipments.filter((s) => s.id !== excludeShipmentId) } : f;
+  const { lots, over } = pointLots(g);
+  const st = {};
+  for (const [pid, arr] of Object.entries(lots)) for (const lot of arr) addQty(st[pid] ||= {}, lot.qty);
+  for (const [pid, q] of Object.entries(over)) addQty(st[pid] ||= {}, q, -1);
   return st;
 }
+
+// 巴西库存（到货即入库，不再单独记拆包）{大类id: 件数}
+export function brazilStock(f) {
+  const st = {};
+  for (const sh of f.shipments) if (sh.status === 'done') addQty(st, sh.received);
+  for (const s of f.openStocks) if (s.stage === 'brazil') addQty(st, s.qty);
+  return st;
+}
+
+// ---------- 运费 ----------
+// 返回 {amount, currency, pending(待定), estimate(还没到货的预计), chargedKg}
+export function shipmentFreight(sh, f) {
+  const currency = sh.currency || 'BRL';
+  if (sh.kg == null || sh.pricePerKg == null) return { amount: null, currency, pending: true };
+  if (sh.billing !== 'arrived') {
+    return { amount: round2(sh.kg * sh.pricePerKg), currency, chargedKg: sh.kg, pending: false };
+  }
+  // 按到达重量付：到货后只算到达那部分的重量
+  if (sh.status !== 'done') return { amount: round2(sh.kg * sh.pricePerKg), currency, chargedKg: sh.kg, pending: false, estimate: true };
+  const kg = round2(sh.kg * arrivedWeightRatio(sh, f), 3);
+  return { amount: round2(kg * sh.pricePerKg), currency, chargedKg: kg, pending: false };
+}
+
+// 到达部分占发出重量的比例（按各大类单件重量；没填重量就按件数）
+export function arrivedWeightRatio(sh, f) {
+  const w = (cat) => f.byId[cat]?.unitWeight;
+  const cats = Object.keys(sh.qty || {});
+  const useWeight = cats.every((c) => w(c) > 0);
+  const total = cats.reduce((s, c) => s + (sh.qty[c] || 0) * (useWeight ? w(c) : 1), 0);
+  if (!total) return 0;
+  const got = cats.reduce((s, c) => s + (sh.received?.[c] || 0) * (useWeight ? w(c) : 1), 0);
+  return got / total;
+}
+
+function round2(n, d = 2) { const m = 10 ** d; return Math.round(n * m) / m; }
 
 export function stats(f) {
   const transit = f.orders.filter((o) => o.status === 'transit');
   const stock = pointStock(f);
+  const shipT = f.shipments.filter((s) => s.status === 'transit');
   return {
     courier: { orders: transit.length, pcs: transit.reduce((s, o) => s + sumQty(o.qty), 0) },
     collect: {
       toCheck: f.orders.filter((o) => o.status === 'check').length,
       stockPcs: Object.values(stock).reduce((s, q) => s + sumQty(q), 0),
     },
-    transit: { batches: 0, pcs: 0 },
-    arrival: { toCheck: 0, stockPcs: 0 },
+    transit: { batches: shipT.length, pcs: shipT.reduce((s, x) => s + sumQty(x.qty), 0) },
+    arrival: { toCheck: f.shipments.filter((s) => s.status === 'check').length, stockPcs: sumQty(brazilStock(f)) },
     shortages: f.shortages.filter((x) => x.status === 'open').length,
   };
 }
@@ -76,13 +152,23 @@ export function flowReminders(f, days) {
       tips.push({ text: `${name(o.supplierId)} ${o.tracking || ''} 发出 ${n} 天，代收点还没签收`, href: `#/order/view/${encodeURIComponent(o.id)}`, warn: true });
     }
   }
-  // 代收点存放太久（按最早入库还在库存里的那单算；C 部分接上发货后按先到先走扣减）
-  const stock = pointStock(f);
-  for (const [pid, q] of Object.entries(stock)) {
-    if (!sumQty(q)) continue;
-    const oldest = f.orders.filter((o) => o.status === 'done' && o.pointId === pid).map((o) => o.checkedAt).sort()[0];
-    const n = daysAgo(oldest);
-    if (n >= days.atPoint) tips.push({ text: `代收点 ${name(pid)} 有货放了 ${n} 天还没发出`, href: '#/collect', warn: true });
+  // 代收点存放太久（按先到先走，最早一批还没发完的货）
+  const { lots } = pointLots(f);
+  for (const [pid, arr] of Object.entries(lots)) {
+    const oldest = arr.find((lot) => sumQty(lot.qty) > 0);
+    if (!oldest) continue;
+    const n = daysAgo(oldest.at);
+    if (n >= days.atPoint) tips.push({ text: `代收点 ${name(pid)} 有货放了 ${n} 天还没发出`, href: `#/sendout/${encodeURIComponent(pid)}`, warn: true });
+  }
+  // 发往巴西的批次
+  for (const sh of f.shipments) {
+    const label = `${name(sh.channelId)}（${sh.date}，代收点 ${name(sh.pointId)}）`;
+    if (sh.status === 'transit' && !sh.tracking && daysAgo(sh.date) >= days.noTracking) {
+      tips.push({ text: `${label} 发出 ${daysAgo(sh.date)} 天还没填单号或航班号`, href: `#/ship/edit/${encodeURIComponent(sh.id)}`, warn: true });
+    }
+    if (sh.status === 'done' && shipmentFreight(sh, f).pending) {
+      tips.push({ text: `${label} 已到货，运费还没填（成本待定）`, href: `#/ship/edit/${encodeURIComponent(sh.id)}`, warn: true });
+    }
   }
   return tips;
 }
