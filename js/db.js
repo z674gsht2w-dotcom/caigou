@@ -74,25 +74,45 @@ export function getItem(id) {
   return run(['items'], 'readonly', (t) => p(t.objectStore('items').get(id)));
 }
 
-// 保存一条记录，同时写修改记录
-export function saveItem(item, who) {
+// 一次保存多条、删除多条（要么全部成功，要么全部不改），每条都写修改记录
+export function saveMany(puts = [], dels = [], who) {
   const now = new Date().toISOString();
   return run(['items', 'log'], 'readwrite', async (t) => {
     const store = t.objectStore('items');
-    const before = item.id ? await p(store.get(item.id)) : null;
-    const next = { ...item };
-    if (!next.id) next.id = uid(next.type);
-    if (!before) { next.createdAt = now; next.createdBy = who; }
-    else { next.createdAt = before.createdAt; next.createdBy = before.createdBy; }
-    next.updatedAt = now;
-    next.updatedBy = who;
-    await p(store.put(next));
-    await p(t.objectStore('log').add({
-      at: now, who, action: before ? 'edit' : 'add', type: next.type, id: next.id,
-      before: before || null, after: next,
-    }));
-    return next;
+    const logs = t.objectStore('log');
+    const out = [];
+    for (const item of puts) {
+      const before = item.id ? await p(store.get(item.id)) : null;
+      const next = { ...item };
+      if (!next.id) next.id = uid(next.type);
+      if (!before) { next.createdAt = now; next.createdBy = who; }
+      else { next.createdAt = before.createdAt; next.createdBy = before.createdBy; }
+      next.updatedAt = now;
+      next.updatedBy = who;
+      await p(store.put(next));
+      await p(logs.add({ at: now, who, action: before ? 'edit' : 'add', type: next.type, id: next.id, before: before || null, after: next }));
+      out.push(next);
+    }
+    for (const id of dels) {
+      const before = await p(store.get(id));
+      if (!before) continue;
+      await p(store.delete(id));
+      await p(logs.add({ at: now, who, action: 'delete', type: before.type, id, before, after: null }));
+    }
+    return out;
   });
+}
+
+// 保存一条记录，同时写修改记录
+export async function saveItem(item, who) {
+  const [saved] = await saveMany([item], [], who);
+  return saved;
+}
+
+// 某几条记录的修改历史（谁、何时、改了什么）
+export async function logsFor(ids, extra = () => false) {
+  const all = await run(['log'], 'readonly', (t) => p(t.objectStore('log').getAll()));
+  return all.filter((l) => ids.includes(l.id) || extra(l));
 }
 
 export function deleteItem(id, who) {

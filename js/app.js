@@ -1,6 +1,7 @@
 import * as db from './db.js';
+import * as F from './flow.js';
 
-const VERSION = '0.2.2';
+const VERSION = '0.3.0';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -196,24 +197,18 @@ function readForm(form, fields) {
 }
 
 // ---------- 首页数字和提醒 ----------
-// 流程记录在 B、C 部分加入；现在先返回 0
 async function stageStats() {
-  return {
-    courier: { orders: 0, pcs: 0 },
-    collect: { toCheck: 0, stockPcs: 0 },
-    transit: { batches: 0, pcs: 0 },
-    arrival: { toCheck: 0, stockPcs: 0 },
-    shortages: 0,
-  };
+  return F.stats(await F.loadFlow());
 }
 
 async function reminders() {
-  const [opening, rates, lastBackup, items] = await Promise.all([
+  const [opening, rates, lastBackup, items, days, flow] = await Promise.all([
     db.getKV('opening'), db.listType('rate'), db.getKV('lastBackup'), db.allItems(),
+    db.getKV('reminderDays', {}), F.loadFlow(),
   ]);
   const of = (t) => items.filter((x) => x.type === t && x.active !== false);
   const curM = monthKey();
-  const tips = [];
+  const tips = F.flowReminders(flow, { ...REMIND_DEF, ...days });
   if (!isStandalone()) tips.push({ text: '用 Safari「分享 → 添加到主屏幕」，以后从主屏幕图标打开（数据更安全，断网也能用）' });
   if (!opening) tips.push({ text: '还没填期初余额', href: '#/settings/opening' });
   if (!rates.some((r) => r.month === curM)) tips.push({ text: `本月（${curM}）汇率还没填`, href: '#/settings/rates' });
@@ -234,13 +229,17 @@ const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.g
 const byDateDesc = (a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || '');
 
 async function accountState(excludeId = null) {
-  const [opening, ins] = await Promise.all([db.getKV('opening'), db.listType('cnyIn')]);
+  const [opening, ins, shorts] = await Promise.all([db.getKV('opening'), db.listType('cnyIn'), db.listType('shortage')]);
   let cny = opening?.cny ?? 0;
   let debt = opening?.debt ?? 0;
   for (const x of ins) {
     if (x.id === excludeId) continue;
     cny += (x.amount || 0) - (x.repay || 0);
     debt -= x.repay || 0;
+  }
+  // 供应商退款选了“退回人民币账户”的，加进余额
+  for (const s of shorts) {
+    if (s.status === 'refunded' && s.resolution?.method === 'account') cny += s.resolution.amount || 0;
   }
   const r2 = (n) => Math.round(n * 100) / 100;
   return { hasOpening: !!opening, cny: r2(cny), debt: r2(debt) };
@@ -466,26 +465,463 @@ async function brlEditView(idRaw) {
 
 const later = (part, what) => `<div class="card empty">${what}<br>在 ${part} 部分做。</div>`;
 
-views.order = async () => ({ title: '新建订单', sub: '供应商在设置里添加', back: ['#/home', '进货物流'], html: later('B', '新建订单') });
-views.courier = async () => ({ title: '快递在途', sub: '点“已签收”，货进代收点', back: ['#/home', '进货物流'], html: later('B', '快递在途') });
-views.collect = async () => ({ title: '代收点', sub: '核对数量', back: ['#/home', '进货物流'], html: later('B', '代收点核对和库存') });
+// ---------- 流程页面用的小部件 ----------
+const nowISO = () => new Date().toISOString();
+const sortedCats = (f) => f.categories.slice().sort(byCreated);
+const nameOf = (f, id) => f.byId[id]?.name ?? '（已删除）';
+
+function qtyText(f, q) {
+  const parts = sortedCats(f).filter((c) => q?.[c.id]).map((c) => `${c.name} ${q[c.id]}`);
+  return parts.length ? parts.join(' · ') : '0 件';
+}
+
+function chipGroup(name, opts, sel) {
+  return `<div class="chips" data-group="${name}">${opts.map(([v, l]) =>
+    `<button type="button" class="chip ${v === sel ? 'on' : ''}" data-v="${esc(v)}">${esc(l)}</button>`).join('')}
+    <input type="hidden" name="${name}" value="${esc(sel ?? '')}"></div>`;
+}
+
+function bindChips(root = document) {
+  $$('[data-group]', root).forEach((g) => g.addEventListener('click', (e) => {
+    const b = e.target.closest('.chip');
+    if (!b) return;
+    $$('.chip', g).forEach((x) => x.classList.toggle('on', x === b));
+    g.querySelector('input').value = b.dataset.v;
+  }));
+}
+
+function qtyGrid(cats, vals = {}, prefix = 'q_', disabled = false) {
+  return `<div class="grid3">${cats.map((c) => `<label class="field">${esc(c.name)}
+    <input name="${prefix}${c.id}" inputmode="numeric" autocomplete="off" value="${vals?.[c.id] ?? ''}" ${disabled ? 'disabled' : ''}></label>`).join('')}</div>`;
+}
+
+function readQty(form, cats, prefix = 'q_') {
+  const q = {};
+  for (const c of cats) {
+    const el = form.querySelector(`[name="${prefix}${c.id}"]`);
+    if (!el) continue;
+    const n = parseNum(el.value);
+    if (n == null) continue;
+    if (Number.isNaN(n) || !Number.isInteger(n) || n < 0) throw new Error(`「${c.name}」要填 0 或正整数`);
+    if (n > 0) q[c.id] = n;
+  }
+  return q;
+}
+
+const kuaidiUrl = (no) => `https://m.kuaidi100.com/result.jsp?nu=${encodeURIComponent(no)}`;
+function bindTrackingButtons(root = document) {
+  $$('[data-copyno]', root).forEach((b) => b.addEventListener('click', () => copyText(b.dataset.copyno)));
+  $$('[data-query]', root).forEach((b) => b.addEventListener('click', () => {
+    copyText(b.dataset.query);
+    window.open(kuaidiUrl(b.dataset.query), '_blank');
+  }));
+}
+
+function trackingRow(no, editHref) {
+  if (!no) return `<div class="kv"><span>还没填单号</span><a class="btn" href="${editHref}">补填单号</a></div>`;
+  return `<div class="trow"><span class="tno">${esc(no)}</span><span class="tbtns">
+    <button type="button" class="btn" data-copyno="${esc(no)}">复制</button>
+    <button type="button" class="btn" data-query="${esc(no)}">查快递</button></span></div>`;
+}
+
+// ---------- 新建 / 修改订单 ----------
+views.order = async (parts) => {
+  if (parts[1] === 'view') return orderView(parts[2]);
+  return orderFormView(parts[1] === 'edit' ? parts[2] : null);
+};
+
+async function orderFormView(idRaw) {
+  const f = await F.loadFlow();
+  const id = idRaw ? decodeURIComponent(idRaw) : null;
+  const cur = id ? f.byId[id] : null;
+  if (id && !cur) throw new Error('这个订单不存在了');
+  const keep = (x, used) => x.active !== false || x.id === used;
+  const sups = f.suppliers.filter((x) => keep(x, cur?.supplierId)).sort(byCreated);
+  const pts = f.points.filter((x) => keep(x, cur?.pointId)).sort(byCreated);
+  const cats = sortedCats(f).filter((c) => c.active !== false || cur?.qty?.[c.id]);
+  const back = cur ? [`#/order/view/${encodeURIComponent(cur.id)}`, '订单详情'] : ['#/home', '进货物流'];
+  if (!sups.length || !pts.length) {
+    return {
+      title: '新建订单', sub: '供应商在设置里添加', back,
+      html: `<div class="card empty">先在设置里添加${!sups.length ? '供应商' : ''}${!sups.length && !pts.length ? '和' : ''}${!pts.length ? '代收点' : ''}</div>
+      <a class="btn orange big" href="#/settings/list/${!sups.length ? 'supplier' : 'point'}">去添加</a>`,
+    };
+  }
+  const locked = cur?.status === 'done';
+  return {
+    title: cur ? '修改订单' : '新建订单',
+    sub: '供应商在设置里添加',
+    back,
+    html: `
+    <form id="f" class="form">
+      <span class="label">供应商</span>
+      ${chipGroup('supplierId', sups.map((s) => [s.id, s.name]), cur?.supplierId ?? (sups.length === 1 ? sups[0].id : ''))}
+      <label class="field">快递单号<input name="tracking" autocomplete="off" value="${esc(cur?.tracking ?? '')}"></label>
+      <span class="label">件数（没有的留空）</span>
+      ${qtyGrid(cats, cur?.qty, 'q_', locked)}
+      ${locked ? '<small class="hint warn">这单已入库。要改数量，先在订单详情里点“撤回核对”。</small>' : ''}
+      <span class="label">代收点</span>
+      ${chipGroup('pointId', pts.map((x) => [x.id, x.name]), cur?.pointId ?? (pts.length === 1 ? pts[0].id : ''))}
+      <label class="field">发出日期<input type="date" name="date" value="${esc(cur?.date ?? today())}"></label>
+      <span class="hint">货款可以以后在供应商账里补。还没有单号也可以先保存，之后补填。</span>
+      <button class="btn orange big" type="submit">${cur ? '保存修改' : '完成订单'}</button>
+    </form>`,
+    bind() {
+      bindChips();
+      $('#f').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const form = e.target;
+          const supplierId = form.supplierId.value;
+          const pointId = form.pointId.value;
+          const tracking = form.tracking.value.trim();
+          const date = form.date.value;
+          if (!supplierId) throw new Error('请选供应商');
+          if (!pointId) throw new Error('请选代收点');
+          if (!date) throw new Error('请填发出日期');
+          const qty = locked ? cur.qty : readQty(form, cats);
+          if (!F.sumQty(qty)) throw new Error('至少填一个大类的件数');
+          if (tracking) {
+            const dup = f.orders.find((o) => o.id !== id && o.tracking === tracking);
+            if (dup && !confirm(`单号 ${tracking} 已经记过（${nameOf(f, dup.supplierId)}，${dup.date}）。仍然保存？`)) return;
+          }
+          const data = { supplierId, pointId, tracking, date, qty };
+          const saved = await db.saveItem(cur ? { ...cur, ...data } : { type: 'order', status: 'transit', ...data }, await who());
+          toast(cur ? '已保存修改' : '已记录，进入快递在途');
+          location.hash = cur ? `#/order/view/${encodeURIComponent(saved.id)}` : '#/courier';
+        } catch (err) { alert(err.message); }
+      });
+    },
+  };
+}
+
+// ---------- 快递在途 ----------
+views.courier = async () => {
+  const f = await F.loadFlow();
+  const list = f.orders.filter((o) => o.status === 'transit').sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  const card = (o) => `
+    <div class="item">
+      <a class="item-title" href="#/order/view/${encodeURIComponent(o.id)}">
+        <span>${esc(nameOf(f, o.supplierId))}${o.resendOf ? ' <span class="tag orange">补发</span>' : ''}</span>
+        <span class="tag">代收点 ${esc(nameOf(f, o.pointId))}</span></a>
+      <div class="item-sub">${esc(qtyText(f, o.qty))} · ${esc(o.date)} 发出</div>
+      ${trackingRow(o.tracking, `#/order/edit/${encodeURIComponent(o.id)}`)}
+      <button type="button" class="btn orange block" data-sign="${esc(o.id)}">已签收</button>
+    </div>`;
+  return {
+    title: '快递在途',
+    sub: '点“已签收”，货进代收点',
+    back: ['#/home', '进货物流'],
+    html: list.length ? list.map(card).join('') : '<div class="card empty">没有在途的快递</div>',
+    bind() {
+      bindTrackingButtons();
+      $$('[data-sign]').forEach((b) => b.addEventListener('click', async () => {
+        const o = f.byId[b.dataset.sign];
+        await db.saveItem({ ...o, status: 'check', signedAt: nowISO() }, await who());
+        toast('已签收，去代收点核对数量');
+        render();
+      }));
+    },
+  };
+};
+
+// ---------- 代收点：核对 + 库存 ----------
+views.collect = async () => {
+  const f = await F.loadFlow();
+  const list = f.orders.filter((o) => o.status === 'check').sort((a, b) => (a.signedAt || '').localeCompare(b.signedAt || ''));
+  const stock = F.pointStock(f);
+  const pts = f.points.filter((p) => p.active !== false || F.sumQty(stock[p.id])).sort(byCreated);
+  const card = (o) => {
+    const cats = sortedCats(f).filter((c) => o.qty[c.id]);
+    return `
+    <div class="item">
+      <a class="item-title" href="#/order/view/${encodeURIComponent(o.id)}">
+        <span>${esc(nameOf(f, o.supplierId))} · 代收点 ${esc(nameOf(f, o.pointId))}</span><span class="tag orange">待核对</span></a>
+      <div class="item-sub">订单：${esc(qtyText(f, o.qty))}${o.tracking ? ` · ${esc(o.tracking)}` : ''}</div>
+      <div class="btns">
+        <button type="button" class="btn orange" data-ok="${esc(o.id)}">已确认数量</button>
+        <button type="button" class="btn" data-misstoggle="${esc(o.id)}">缺少</button>
+      </div>
+      <form class="form" data-miss="${esc(o.id)}" hidden>
+        <span class="label">缺少多少？</span>
+        ${qtyGrid(cats, {}, 'm_')}
+        <span class="hint">到了的件马上入库；缺的件进待处理，责任方：供应商</span>
+        <button class="btn orange" type="submit">确认缺少，送去待处理</button>
+      </form>
+    </div>`;
+  };
+  return {
+    title: '代收点',
+    sub: '核对数量',
+    back: ['#/home', '进货物流'],
+    html: `
+    ${list.length ? list.map(card).join('') : '<div class="card empty">没有待核对的快递</div>'}
+    <span class="label">代收点库存</span>
+    ${pts.length ? `<div class="card rows">${pts.map((p) => `
+      <a class="row" href="#/sendout/${encodeURIComponent(p.id)}"><span class="muted">代收点 ${esc(p.name)} ›</span><span><b>${esc(qtyText(f, stock[p.id]))}</b></span></a>`).join('')}</div>
+      <span class="hint">点代收点的名字，记一次发货</span>` : '<div class="card empty">还没有代收点</div>'}`,
+    bind() {
+      $$('[data-ok]').forEach((b) => b.addEventListener('click', async () => {
+        const o = f.byId[b.dataset.ok];
+        await db.saveItem({ ...o, status: 'done', checkedAt: nowISO(), received: { ...o.qty } }, await who());
+        toast('已入库');
+        render();
+      }));
+      $$('[data-misstoggle]').forEach((b) => b.addEventListener('click', () => {
+        const form = $(`[data-miss="${CSS.escape(b.dataset.misstoggle)}"]`);
+        form.hidden = !form.hidden;
+        if (!form.hidden) form.querySelector('input')?.focus();
+      }));
+      $$('[data-miss]').forEach((form) => form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const o = f.byId[form.dataset.miss];
+          const cats = sortedCats(f).filter((c) => o.qty[c.id]);
+          const miss = readQty(form, cats, 'm_');
+          if (!F.sumQty(miss)) throw new Error('请填缺少的件数');
+          for (const c of cats) if ((miss[c.id] || 0) > o.qty[c.id]) throw new Error(`「${c.name}」缺少的不能比订单的 ${o.qty[c.id]} 件多`);
+          const received = F.subQty(o.qty, miss);
+          const sid = db.uid('shortage');
+          await db.saveMany([
+            { ...o, status: 'done', checkedAt: nowISO(), received, shortageId: sid },
+            { id: sid, type: 'shortage', orderId: o.id, supplierId: o.supplierId, pointId: o.pointId, qty: miss, status: 'open', date: today() },
+          ], [], await who());
+          toast(F.sumQty(received) ? `${F.sumQty(received)} 件已入库，缺的进待处理` : '缺的进待处理');
+          render();
+        } catch (err) { alert(err.message); }
+      }));
+    },
+  };
+};
+
+views.sendout = async (parts) => {
+  const f = await F.loadFlow();
+  const pid = decodeURIComponent(parts[1] || '');
+  const p = f.byId[pid];
+  if (!p) throw new Error('这个代收点不存在了');
+  const stock = F.pointStock(f)[pid] || {};
+  return {
+    title: '发往巴西',
+    sub: `从代收点 ${p.name} 发出`,
+    back: ['#/collect', '代收点'],
+    html: `
+    <div class="card">
+      <span class="item-title">代收点 ${esc(p.name)} · 现有库存</span>
+      ${sortedCats(f).filter((c) => stock[c.id]).map((c) => `<div class="kv"><span>${esc(c.name)}</span><span>${stock[c.id]} 件</span></div>`).join('') || '<span class="muted">没有库存</span>'}
+    </div>
+    ${later('C', '选渠道、填件数和公斤数、确认发出')}`,
+  };
+};
+
+// ---------- 订单详情：状态、撤回、修改记录 ----------
+const SHORT_STATUS = { open: '待处理', resent: '已补发', refunded: '已退款' };
+const REFUND_METHOD = { account: '退回人民币账户', credit: '挂在供应商账上抵下次货款', unpaid: '货款还没付，直接少付' };
+
+function describeLog(l, f) {
+  const head = `${WHO[l.who] || ''} ${fmtTime(l.at)}`;
+  const kind = l.type === 'shortage' ? '少货' : '订单';
+  if (l.action === 'add') return `${head} 新建${kind}${l.type === 'shortage' ? `：少收 ${qtyText(f, l.after?.qty)}` : ''}`;
+  if (l.action === 'delete') return `${head} 删除${kind}`;
+  const b = l.before || {};
+  const a = l.after || {};
+  const ch = [];
+  if ((b.tracking || '') !== (a.tracking || '')) ch.push(`单号 ${b.tracking || '空'} → ${a.tracking || '空'}`);
+  if (b.supplierId !== a.supplierId) ch.push(`供应商 ${nameOf(f, b.supplierId)} → ${nameOf(f, a.supplierId)}`);
+  if (b.pointId !== a.pointId) ch.push(`代收点 ${nameOf(f, b.pointId)} → ${nameOf(f, a.pointId)}`);
+  if (b.date !== a.date) ch.push(`日期 ${b.date || '空'} → ${a.date || '空'}`);
+  if (b.status !== a.status) {
+    const lab = l.type === 'shortage' ? SHORT_STATUS : F.STATUS;
+    ch.push(`状态 ${lab[b.status] || b.status} → ${lab[a.status] || a.status}`);
+  }
+  const qtyDiff = (key, label) => {
+    const keys = new Set([...Object.keys(b[key] || {}), ...Object.keys(a[key] || {})]);
+    for (const k of keys) {
+      const x = b[key]?.[k] || 0;
+      const y = a[key]?.[k] || 0;
+      if (x !== y && b[key]) ch.push(`${label}${nameOf(f, k)} ${x} → ${y}`);
+    }
+  };
+  qtyDiff('qty', '');
+  if (!b.received && a.received) ch.push(`实收入库 ${qtyText(f, a.received)}`);
+  else qtyDiff('received', '实收');
+  if (a.resolution && JSON.stringify(a.resolution) !== JSON.stringify(b.resolution)) {
+    ch.push(a.resolution.kind === 'resend' ? `补发 单号 ${a.resolution.tracking || '空'}` : `退款 ${fmtCNY(a.resolution.amount)}（${REFUND_METHOD[a.resolution.method]}）`);
+  }
+  return `${head}：${ch.join('；') || '修改'}`;
+}
+
+async function orderView(idRaw) {
+  const f = await F.loadFlow();
+  const id = decodeURIComponent(idRaw || '');
+  const o = f.byId[id];
+  if (!o || o.type !== 'order') throw new Error('这个订单不存在了');
+  const s = o.shortageId ? f.byId[o.shortageId] : null;
+  const src = o.resendOf ? f.byId[o.resendOf] : null;
+  const logs = (await db.logsFor([o.id], (l) => l.type === 'shortage' && (l.after || l.before)?.orderId === o.id))
+    .sort((a, b) => b.at.localeCompare(a.at) || b.seq - a.seq);
+  const kv = (k, v) => `<div class="kv"><span>${k}</span><span>${v}</span></div>`;
+  const back = { transit: ['#/courier', '快递在途'], check: ['#/collect', '代收点'], done: ['#/collect', '代收点'] }[o.status];
+  return {
+    title: `${nameOf(f, o.supplierId)} 的订单`,
+    sub: F.STATUS[o.status],
+    back,
+    html: `
+    <div class="card">
+      ${kv('供应商', esc(nameOf(f, o.supplierId)))}
+      ${kv('代收点', esc(nameOf(f, o.pointId)))}
+      ${kv('发出日期', esc(o.date))}
+      ${kv('订单件数', esc(qtyText(f, o.qty)))}
+      ${o.status === 'done' ? kv('实收入库', esc(qtyText(f, o.received))) : ''}
+      ${o.signedAt ? kv('签收', fmtTime(o.signedAt)) : ''}
+      ${o.checkedAt ? kv('核对', fmtTime(o.checkedAt)) : ''}
+      ${s ? kv('少收', `${esc(qtyText(f, s.qty))}（${SHORT_STATUS[s.status]}）`) : ''}
+      ${src ? kv('补发自', `${esc(qtyText(f, src.qty))} 的少货`) : ''}
+      ${trackingRow(o.tracking, `#/order/edit/${encodeURIComponent(o.id)}`)}
+    </div>
+    <div class="btns">
+      <a class="btn" href="#/order/edit/${encodeURIComponent(o.id)}">${o.status === 'done' ? '修改单号/日期' : '修改'}</a>
+      ${o.status === 'transit' ? '<button type="button" class="btn orange" id="sign">已签收</button>' : ''}
+      ${o.status === 'check' ? '<button type="button" class="btn" id="unsign">撤回签收</button>' : ''}
+      ${o.status === 'done' ? '<button type="button" class="btn" id="uncheck">撤回核对</button>' : ''}
+    </div>
+    ${o.status === 'transit' ? '<button type="button" class="btn block danger" id="del">删除这个订单</button>' : ''}
+    <span class="label">修改记录</span>
+    <div class="card">${logs.map((l) => `<div class="hint">${esc(describeLog(l, f))}</div>`).join('') || '<span class="muted">没有记录</span>'}</div>`,
+    async bind() {
+      bindTrackingButtons();
+      const w = await who();
+      $('#sign')?.addEventListener('click', async () => {
+        await db.saveItem({ ...o, status: 'check', signedAt: nowISO() }, w);
+        toast('已签收'); render();
+      });
+      $('#unsign')?.addEventListener('click', async () => {
+        if (!confirm('撤回签收，这单回到“快递在途”？')) return;
+        await db.saveItem({ ...o, status: 'transit', signedAt: null }, w);
+        toast('已撤回'); render();
+      });
+      $('#uncheck')?.addEventListener('click', async () => {
+        if (s && s.status !== 'open') return alert('这单的少货已经处理过（补发或退款）。请先到 待处理 → 已处理 里撤销那次处理，再撤回核对。');
+        if (!confirm('撤回核对，这单回到“待核对”，入库的件从代收点库存里去掉？')) return;
+        await db.saveMany([{ ...o, status: 'check', checkedAt: null, received: null, shortageId: null }], s ? [s.id] : [], w);
+        toast('已撤回'); render();
+      });
+      $('#del')?.addEventListener('click', async () => {
+        if (!confirm('删除这个订单？（修改记录会保留）')) return;
+        const puts = [];
+        if (src && src.status === 'resent') puts.push({ ...src, status: 'open', resolution: null, resolvedAt: null });
+        await db.saveMany(puts, [o.id], w);
+        toast(src ? '已删除，原来的少货回到待处理' : '已删除');
+        location.hash = '#/courier';
+      });
+    },
+  };
+}
+
 views.transit = async () => ({ title: '巴西在途', sub: '到了就点“到巴西了”去核对', back: ['#/home', '进货物流'], html: later('C', '巴西在途') });
 views.arrival = async () => ({ title: '巴西到货核对', sub: '核对实收数量', back: ['#/home', '进货物流'], html: later('C', '巴西到货核对') });
 
 views.pending = async () => {
-  const tips = await reminders();
+  const [tips, f] = await Promise.all([reminders(), F.loadFlow()]);
+  const open = f.shortages.filter((s) => s.status === 'open').sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  const done = f.shortages.filter((s) => s.status !== 'open').sort((a, b) => (b.resolvedAt || '').localeCompare(a.resolvedAt || '')).slice(0, 30);
+  const card = (s) => {
+    const o = f.byId[s.orderId];
+    const sid = esc(s.id);
+    return `
+    <div class="item">
+      <a class="item-title" href="#/order/view/${encodeURIComponent(s.orderId)}">
+        <span>${esc(nameOf(f, s.supplierId))}${o?.tracking ? ` · ${esc(o.tracking)}` : ''}</span><span class="tag">责任方：供应商</span></a>
+      <div class="item-sub">代收点 ${esc(nameOf(f, s.pointId))} 少收：${esc(qtyText(f, s.qty))}</div>
+      <div class="btns">
+        <button type="button" class="btn" data-open="resend-${sid}">补发（填新单号）</button>
+        <button type="button" class="btn" data-open="refund-${sid}">退款（填金额）</button>
+      </div>
+      <form class="form" data-resend="${sid}" id="resend-${sid}" hidden>
+        <label class="field">新快递单号<input name="tracking" autocomplete="off"></label>
+        <label class="field">补发日期<input type="date" name="date" value="${today()}"></label>
+        <span class="hint">补发 ${esc(qtyText(f, s.qty))}，生成一条新的快递在途，不重复计算货款</span>
+        <button class="btn orange" type="submit">确认补发</button>
+      </form>
+      <form class="form" data-refund="${sid}" id="refund-${sid}" hidden>
+        <label class="field">退款金额<span class="inrow"><input name="amount" inputmode="decimal" autocomplete="off"><span class="unit">元</span></span></label>
+        ${chipGroup('method', Object.entries(REFUND_METHOD), '')}
+        <button class="btn orange" type="submit">确认退款</button>
+      </form>
+    </div>`;
+  };
+  const doneRow = (s) => {
+    const r = s.resolution || {};
+    const what = r.kind === 'resend' ? `已补发 ${r.tracking || ''}` : `已退款 ${fmtCNY(r.amount)} · ${REFUND_METHOD[r.method] || ''}`;
+    return `<div class="row"><span>${esc(nameOf(f, s.supplierId))} 少收 ${esc(qtyText(f, s.qty))}<br><small class="hint">${esc(what)} · ${fmtTime(s.resolvedAt)}</small></span>
+      <button type="button" class="btn" data-undo="${esc(s.id)}">撤销</button></div>`;
+  };
   return {
     title: '待处理',
     sub: '少货和提醒',
     back: ['#/home', '进货物流'],
     html: `
     <span class="label">少货</span>
-    <div class="card empty">代收点少收的件会显示在这里（B 部分做）</div>
+    ${open.length ? open.map(card).join('') : '<div class="card empty">没有少货</div>'}
     <span class="label">提醒</span>
     ${tips.length ? `<div class="card rows">${tips.map((t) => t.href
       ? `<a class="row" href="${t.href}"><span${t.warn ? ' style="color:var(--orange)"' : ''}>${esc(t.text)}</span><span class="right">›</span></a>`
       : `<div class="row"><span>${esc(t.text)}</span></div>`).join('')}</div>`
-      : '<div class="card empty">没有提醒</div>'}`,
+      : '<div class="card empty">没有提醒</div>'}
+    ${done.length ? `<span class="label">已处理（保留记录）</span><div class="card rows">${done.map(doneRow).join('')}</div>` : ''}`,
+    bind() {
+      bindChips();
+      $$('[data-open]').forEach((b) => b.addEventListener('click', () => {
+        const form = document.getElementById(b.dataset.open);
+        const other = form.parentElement.querySelectorAll('form');
+        other.forEach((x) => { if (x !== form) x.hidden = true; });
+        form.hidden = !form.hidden;
+      }));
+      $$('[data-resend]').forEach((form) => form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const s = f.byId[form.dataset.resend];
+          const tracking = form.tracking.value.trim();
+          if (!tracking) throw new Error('请填新快递单号');
+          const date = form.date.value || today();
+          const oid = db.uid('order');
+          await db.saveMany([
+            { id: oid, type: 'order', status: 'transit', resendOf: s.id, supplierId: s.supplierId, pointId: s.pointId, tracking, date, qty: { ...s.qty } },
+            { ...s, status: 'resent', resolvedAt: nowISO(), resolution: { kind: 'resend', orderId: oid, tracking } },
+          ], [], await who());
+          toast('已补发，进入快递在途');
+          render();
+        } catch (err) { alert(err.message); }
+      }));
+      $$('[data-refund]').forEach((form) => form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const s = f.byId[form.dataset.refund];
+          const amount = parseNum(form.amount.value);
+          if (!(amount > 0)) throw new Error('请填退款金额');
+          const method = form.method.value;
+          if (!method) throw new Error('请选退款方式');
+          await db.saveItem({ ...s, status: 'refunded', resolvedAt: nowISO(), resolution: { kind: 'refund', amount, method } }, await who());
+          toast(method === 'account' ? '已退款，人民币余额已增加' : '已退款');
+          render();
+        } catch (err) { alert(err.message); }
+      }));
+      $$('[data-undo]').forEach((b) => b.addEventListener('click', async () => {
+        const s = f.byId[b.dataset.undo];
+        const r = s.resolution || {};
+        const w = await who();
+        if (r.kind === 'resend') {
+          const ro = f.byId[r.orderId];
+          if (ro && ro.status !== 'transit') return alert('补发的快递已经签收了，不能撤销。要改的话，先在那张订单里撤回签收。');
+          if (!confirm('撤销补发？补发生成的快递在途会删除，少货回到待处理。')) return;
+          await db.saveMany([{ ...s, status: 'open', resolution: null, resolvedAt: null }], ro ? [ro.id] : [], w);
+        } else {
+          if (!confirm('撤销这次退款？少货回到待处理。')) return;
+          await db.saveItem({ ...s, status: 'open', resolution: null, resolvedAt: null }, w);
+        }
+        toast('已撤销');
+        render();
+      }));
+    },
   };
 };
 

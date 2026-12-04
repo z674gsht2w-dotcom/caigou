@@ -153,7 +153,11 @@ input:disabled { opacity: .6; }
 }
 .item.off { opacity: .55; }
 .item-title { font-size: 16px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.item-sub { font-size: 13px; color: var(--muted); white-space: pre-wrap; word-break: break-word; }
+.trow { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.tno { font-size: 14px; word-break: break-all; }
+.tbtns { display: flex; gap: 6px; flex-shrink: 0; }
+.item .form { padding-top: 4px; }
+.item-sub {font-size: 13px; color: var(--muted); white-space: pre-wrap; word-break: break-word; }
 
 /* 底部标签 */
 .nav {
