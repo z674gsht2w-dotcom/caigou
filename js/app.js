@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as F from './flow.js';
 import * as M from './money.js';
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -106,6 +106,16 @@ const ENT = {
       { k: 'note', label: '备注', type: 'textarea' },
     ],
     sub: (x) => [BILLING[billingOf(x)], CUR[x.currency], x.pricePerKg != null ? `${fmtMoney(x.pricePerKg, x.currency)}/公斤` : '每公斤金额未填'].filter(Boolean).join(' · '),
+  },
+  carrier: {
+    noun: '带货人',
+    listTitle: '带货人',
+    fields: [
+      { k: 'name', label: '名字', req: true, hint: '人带发货时直接选这个名字' },
+      { k: 'phone', label: '电话', inputmode: 'tel' },
+      { k: 'note', label: '备注', type: 'textarea' },
+    ],
+    sub: (x) => [x.phone, x.note].filter(Boolean).join(' · ') || '人带',
   },
   category: {
     noun: '大类',
@@ -235,10 +245,7 @@ async function reminders() {
   if (!isStandalone()) tips.push({ text: '用 Safari「分享 → 添加到主屏幕」，以后从主屏幕图标打开（数据更安全，断网也能用）' });
   if (!opening) tips.push({ text: '还没填期初余额', href: '#/settings/opening' });
   if (!rates.some((r) => r.month === curM)) tips.push({ text: `本月（${curM}）汇率还没填`, href: '#/settings/rates' });
-  const pm = prevMonth(curM);
-  if (of('revenue').some((x) => (x.date || '').startsWith(pm)) && !of('monthExp').some((x) => x.month === pm)) {
-    tips.push({ text: `上月（${pm}）支出还没填，月报利润算不全`, href: `#/settings/exp/${pm}`, warn: true });
-  }
+
   if (!of('supplier').length) tips.push({ text: '还没添加供应商', href: '#/settings/list/supplier' });
   if (!of('point').length) tips.push({ text: '还没添加代收点', href: '#/settings/list/point' });
   const catMissing = of('category').filter((c) => c.refPrice == null || c.unitWeight == null);
@@ -342,7 +349,7 @@ views.acct = async (parts) => {
     ${Object.keys(groups).length ? Object.entries(groups).map(([m, rows]) => `
       <span class="label">${esc(m)} · 进 ${fmtCNY(rows.filter((x) => x.amount > 0).reduce((s, x) => s + x.amount, 0))} · 出 ${fmtCNY(-rows.filter((x) => x.amount < 0).reduce((s, x) => s + x.amount, 0))}</span>
       <div class="card rows">${rows.map((x) => `
-        <a class="row" href="${x.href}"><span>${esc(x.text)}<br><small class="hint">${esc(x.date || '')}</small></span>
+        <a class="row" href="${x.href}"${x.bid ? ` data-bid="${esc(x.bid)}"` : ''}><span>${esc(x.text)}<br><small class="hint">${esc(x.date || '')}</small></span>
           <span class="right">${x.amount > 0 ? '+' : ''}${fmtCNY(x.amount)} ›</span></a>`).join('')}</div>`).join('')
       : '<div class="card empty">还没有进出记录</div>'}`,
   };
@@ -479,7 +486,7 @@ async function brlView() {
     ${Object.keys(groups).length ? Object.entries(groups).map(([m, rows]) => `
       <span class="label">${m} · 合计 ${fmtBRL(rows.reduce((s, x) => s + (x.brl || 0), 0))}</span>
       <div class="card rows">${rows.map((x) => `
-        <a class="row" href="#/acct/brl/edit/${encodeURIComponent(x.id)}">
+        <a class="row" href="#/acct/brl/edit/${encodeURIComponent(x.id)}" data-bid="${esc(x.id)}">
           <span>${esc(x.date)}${x.note ? ` · ${esc(x.note)}` : ''}<br><small class="hint">汇率 1 巴币 = ${x.rate != null ? num2(x.rate, 4) : '—'} 元</small></span>
           <span class="right">${fmtBRL(x.brl)} ›</span>
         </a>`).join('')}</div>`).join('') : '<div class="card empty">还没有记录</div>'}
@@ -522,7 +529,8 @@ async function brlEditView(idRaw) {
           if (!(d.brl > 0)) throw new Error('巴币金额要大于 0');
           if (!(d.rate > 0)) throw new Error('汇率要大于 0');
           if ((d.rate < 0.3 || d.rate > 5) && !confirm(`1 巴币 = ${d.rate} 元，看起来不太对（是不是填反了？）。仍然保存？`)) return;
-          await db.saveItem({ ...(cur || { type: 'brlSpend' }), ...d }, await who());
+          const keepAt = cur?.at && cur.at.slice(0, 10) === d.date;
+          await db.saveItem({ ...(cur || { type: 'brlSpend' }), ...d, at: keepAt ? cur.at : `${d.date}T12:00:00` }, await who());
           toast('已保存');
           location.hash = '#/acct/brl';
         } catch (err) { alert(err.message); }
@@ -614,6 +622,60 @@ function trackingRow(no, editHref) {
   return `<div class="trow"><span class="tno">${esc(no)}</span><span class="tbtns">
     <button type="button" class="btn" data-copyno="${esc(no)}">复制</button>
     <button type="button" class="btn" data-query="${esc(no)}">查快递</button></span></div>`;
+}
+
+// ---------- 订单图片：压缩后存在本机 ----------
+async function compressImage(file, max = 1600, q = 0.8) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => {
+      const i = new Image();
+      i.onload = () => res(i);
+      i.onerror = () => rej(new Error('这张图片打不开'));
+      i.src = url;
+    });
+    const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.naturalWidth * k);
+    c.height = Math.round(img.naturalHeight * k);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', q);
+  } finally { URL.revokeObjectURL(url); }
+}
+
+function bindImages(existing) {
+  const state = { keep: existing.slice(), added: [], dropped: [] };
+  const box = $('#thumbs');
+  const draw = () => {
+    box.innerHTML = [
+      ...state.keep.map((x) => `<div class="thumb"><img src="${x.data}" alt="订单图片"><button type="button" aria-label="删除图片" data-rmid="${esc(x.id)}">×</button></div>`),
+      ...state.added.map((d, i) => `<div class="thumb"><img src="${d}" alt="订单图片"><button type="button" aria-label="删除图片" data-rmnew="${i}">×</button></div>`),
+    ].join('');
+  };
+  box.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (b?.dataset.rmid) { state.dropped.push(b.dataset.rmid); state.keep = state.keep.filter((x) => x.id !== b.dataset.rmid); draw(); }
+    else if (b?.dataset.rmnew) { state.added.splice(Number(b.dataset.rmnew), 1); draw(); }
+    else if (e.target.tagName === 'IMG') showImage(e.target.src);
+  });
+  $('#imgIn').addEventListener('change', async (e) => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    for (const file of files) {
+      try { state.added.push(await compressImage(file)); } catch (err) { alert(err.message); }
+    }
+    draw();
+  });
+  draw();
+  return state;
+}
+
+function showImage(src) {
+  const v = document.createElement('div');
+  v.className = 'viewer';
+  v.innerHTML = `<img src="${src}" alt="大图"><span>点任意处关闭</span>`;
+  v.addEventListener('click', () => v.parentNode && v.parentNode.removeChild(v));
+  document.body.appendChild(v);
 }
 
 // ---------- 订单货款：已付款 / 未付款 ----------
@@ -758,12 +820,18 @@ async function orderFormView(idRaw) {
       ${chipGroup('pointId', pts.map((x) => [x.id, x.name]), cur?.pointId ?? (pts.length === 1 ? pts[0].id : ''))}
       <label class="field">发出日期<input type="date" name="date" value="${esc(cur?.date ?? today())}"></label>
       ${cur?.resendOf ? '<span class="hint">这是补发的快递，不重复算货款（按原订单的单价算成本）。</span>' : payBlock(cur, cats)}
+      <label class="field">备注<textarea name="note" rows="3">${esc(cur?.note ?? '')}</textarea></label>
+      <div class="field"><span>图片</span>
+        <div class="thumbs" id="thumbs"></div>
+        <label class="btn filebtn">＋ 添加图片（拍照或从相册选）<input type="file" accept="image/*" multiple id="imgIn"></label>
+      </div>
       <span class="hint">还没有单号也可以先保存，之后补填。</span>
       <button class="btn orange big" type="submit">${cur ? '保存修改' : '完成订单'}</button>
     </form>`,
     bind() {
       bindChips();
       const payUI = cur?.resendOf ? null : bindPay(f, cats);
+      const imgs = bindImages(f.items.filter((x) => x.type === 'image' && cur && x.orderId === cur.id));
       $('#f').addEventListener('submit', async (e) => {
         e.preventDefault();
         try {
@@ -781,8 +849,12 @@ async function orderFormView(idRaw) {
             const dup = f.orders.find((o) => o.id !== id && o.tracking === tracking);
             if (dup && !confirm(`单号 ${tracking} 已经记过（${nameOf(f, dup.supplierId)}，${dup.date}）。仍然保存？`)) return;
           }
-          const data = { supplierId, pointId, tracking, date, qty, ...(payUI ? payUI.read(qty) : {}) };
-          const saved = await db.saveItem(cur ? { ...cur, ...data } : { type: 'order', status: 'transit', ...data }, await who());
+          const data = { supplierId, pointId, tracking, date, qty, note: form.note.value.trim(), ...(payUI ? payUI.read(qty) : {}) };
+          const oid = cur?.id || db.uid('order');
+          const [saved] = await db.saveMany([
+            cur ? { ...cur, ...data } : { id: oid, type: 'order', status: 'transit', ...data },
+            ...imgs.added.map((d) => ({ type: 'image', orderId: oid, data: d })),
+          ], imgs.dropped, await who());
           toast(cur ? '已保存修改' : '已记录，进入快递在途');
           location.hash = cur ? `#/order/view/${encodeURIComponent(saved.id)}` : '#/courier';
         } catch (err) { alert(err.message); }
@@ -796,10 +868,10 @@ views.courier = async () => {
   const f = await F.loadFlow();
   const list = f.orders.filter((o) => o.status === 'transit').sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   const card = (o) => `
-    <div class="item">
+    <div class="item" data-bid="${esc(o.id)}">
       <a class="item-title" href="#/order/view/${encodeURIComponent(o.id)}">
         <span>${esc(nameOf(f, o.supplierId))}${o.resendOf ? ' <span class="tag orange">补发</span>' : ''}</span>
-        <span class="tag">代收点 ${esc(nameOf(f, o.pointId))}</span></a>
+        <span class="tag">${esc(nameOf(f, o.pointId))}</span></a>
       <div class="item-sub">${esc(qtyText(f, o.qty))} · ${esc(o.date)} 发出</div>
       ${trackingRow(o.tracking, `#/order/edit/${encodeURIComponent(o.id)}`)}
       <button type="button" class="btn orange block" data-sign="${esc(o.id)}">已签收</button>
@@ -830,9 +902,9 @@ views.collect = async () => {
   const card = (o) => {
     const cats = sortedCats(f).filter((c) => o.qty[c.id]);
     return `
-    <div class="item">
+    <div class="item" data-bid="${esc(o.id)}">
       <a class="item-title" href="#/order/view/${encodeURIComponent(o.id)}">
-        <span>${esc(nameOf(f, o.supplierId))} ➡️ 代收点 ${esc(nameOf(f, o.pointId))}</span><span class="tag orange">待核对</span></a>
+        <span>${esc(nameOf(f, o.supplierId))} ➡️ ${esc(nameOf(f, o.pointId))}</span><span class="tag orange">待核对</span></a>
       <div class="item-sub">订单：${esc(qtyText(f, o.qty))}${o.tracking ? ` · ${esc(o.tracking)}` : ''}</div>
       <div class="btns">
         <button type="button" class="btn orange" data-ok="${esc(o.id)}">已确认数量</button>
@@ -854,7 +926,7 @@ views.collect = async () => {
     ${list.length ? list.map(card).join('') : '<div class="card empty">没有待核对的快递</div>'}
     <span class="label">代收点库存</span>
     ${pts.length ? `<div class="card rows">${pts.map((p) => `
-      <a class="row" href="#/sendout/${encodeURIComponent(p.id)}"><span class="muted">代收点 ${esc(p.name)} ›</span><span><b>${esc(qtyText(f, stock[p.id]))}</b></span></a>`).join('')}</div>
+      <a class="row" href="#/sendout/${encodeURIComponent(p.id)}"><span class="muted">${esc(p.name)} ›</span><span><b>${esc(qtyText(f, stock[p.id]))}</b></span></a>`).join('')}</div>
       <span class="hint">点代收点的名字，记一次发货</span>` : '<div class="card empty">还没有代收点</div>'}`,
     bind() {
       $$('[data-ok]').forEach((b) => b.addEventListener('click', async () => {
@@ -907,7 +979,7 @@ async function sendoutView(pid) {
   const n = F.sumQty(stock);
   return {
     title: '发往巴西',
-    sub: `代收点 ${p.name}`,
+    sub: `${p.name}`,
     back: ['#/collect', '代收点'],
     html: `
     <div class="card">
@@ -947,15 +1019,16 @@ async function shipFormView({ pointId, shipId, opening }) {
   const stockCard = '';
   const stockText = isOpening ? '' : sortedCats(f).filter((c) => stock[c.id]).map((c) => `${c.name} ${stock[c.id]}`).join(' · ');
   if (!isOpening && !cur && !cats.length) {
-    return { title: '发往巴西', sub: `从代收点 ${p.name} 发出`, back, html: `${stockCard}<div class="card empty">这个代收点现在没有库存可以发</div>` };
+    return { title: '发往巴西', sub: `从 ${p.name} 发出`, back, html: `${stockCard}<div class="card empty">这个代收点现在没有库存可以发</div>` };
   }
   if (!chans.length) {
     return { title: '发往巴西', back, html: '<div class="card empty">先在设置里添加发货渠道</div><a class="btn orange big" href="#/settings/list/channel">去添加</a>' };
   }
   const ch0 = cur ? f.byId[cur.channelId] : null;
+  const carriers = f.items.filter((x) => x.type === 'carrier' && (x.active !== false || x.id === cur?.carrierId)).sort(byCreated);
   return {
     title: cur ? '修改这批货' : isOpening ? '期初：巴西在途' : '新建订单',
-    sub: isOpening ? '已经在路上的货' : `从代收点 ${p.name} 发往巴西`,
+    sub: isOpening ? '已经在路上的货' : `从 ${p.name} 发往巴西`,
     back,
     html: `
     ${stockCard}
@@ -964,7 +1037,11 @@ async function shipFormView({ pointId, shipId, opening }) {
       <span class="label">发往巴西的渠道</span>
       ${chipGroup('channelId', chans.map((c) => [c.id, c.name]), cur?.channelId ?? '')}
       <small class="hint" id="billHint">${ch0 ? esc(billHint(cur.billing)) : ''}</small>
-      <label class="field" id="carrierBox" ${cur?.billing === 'arrived' ? '' : 'hidden'}>带货人姓名<input name="carrier" autocomplete="off" value="${esc(cur?.carrier ?? '')}"></label>
+      <div class="field" id="carrierBox" ${cur?.billing === 'arrived' ? '' : 'hidden'}><span>带货人</span>
+        ${carriers.length ? chipGroup('carrierId', carriers.map((x) => [x.id, x.name]), cur?.carrierId ?? (carriers.length === 1 ? carriers[0].id : ''))
+          : '<a class="hint warn" href="#/settings/list/carrier">还没有带货人，先去 设置 → 带货人 添加 ›</a>'}
+        ${cur?.carrier && !cur?.carrierId ? `<small class="hint">之前手填的名字：${esc(cur.carrier)}</small>` : ''}
+      </div>
       <span class="label">这次发走多少件（留空表示不发）${stockText ? `<br>库存${cur ? '（不算这批）' : ''}：${esc(stockText)}` : ''}</span>
       ${qtyGrid(cats, cur?.qty, 'q_', locked)}
       ${locked ? '<small class="hint warn">这批已到货，件数不能再改。要改先在详情里“撤回到货核对”。</small>' : ''}
@@ -1033,7 +1110,14 @@ async function shipFormView({ pointId, shipId, opening }) {
             billing: cur && cur.channelId === channelId ? cur.billing : billingOf(ch),
           };
           if (isOpening) data.goodsUnitCost = readPriceGrid(form, cats, 'g_');
-          data.carrier = data.billing === 'arrived' ? form.carrier.value.trim() : '';
+          if (data.billing === 'arrived') {
+            data.carrierId = form.carrierId?.value || null;
+            if (carriers.length && !data.carrierId) throw new Error('请选带货人');
+            data.carrier = data.carrierId ? '' : (cur?.carrier || '');
+          } else {
+            data.carrierId = null;
+            data.carrier = '';
+          }
           const saved = await db.saveItem(cur ? { ...cur, ...data } : { type: 'shipment', status: 'transit', opening: isOpening || undefined, ...data }, await who());
           toast(cur ? '已保存修改' : '已发出，进入巴西在途');
           location.hash = cur ? `#/ship/view/${encodeURIComponent(saved.id)}` : '#/transit';
@@ -1054,10 +1138,10 @@ views.transit = async () => {
   const card = (s) => {
     const fr = F.shipmentFreight(s, f);
     return `
-    <div class="item">
+    <div class="item" data-bid="${esc(s.id)}">
       <a class="item-title" href="#/ship/view/${encodeURIComponent(s.id)}">
         <span>${esc(F.shipName(s, f))}${s.opening ? ' <span class="tag">期初</span>' : ''}</span><span class="tag">运输中</span></a>
-      <div class="item-sub">${esc(qtyText(f, s.qty))} · 来自代收点 ${esc(nameOf(f, s.pointId))}</div>
+      <div class="item-sub">${esc(qtyText(f, s.qty))} · 来自 ${esc(nameOf(f, s.pointId))}</div>
       <div class="trow"><span class="tno">${s.tracking ? esc(s.tracking) : '还没填单号'} · ${s.kg != null ? `${s.kg} 公斤` : '公斤待填'}</span>
         <span class="tbtns">${s.tracking ? `<button type="button" class="btn" data-copyno="${esc(s.tracking)}">复制</button>`
           : `<a class="btn" href="#/ship/edit/${encodeURIComponent(s.id)}">补填</a>`}
@@ -1093,8 +1177,8 @@ views.arrival = async () => {
     const cats = sortedCats(f).filter((c) => s.qty[c.id]);
     const sid = esc(s.id);
     return `
-    <div class="item">
-      <a class="item-title" href="#/ship/view/${encodeURIComponent(s.id)}"><span>${esc(F.shipName(s, f))}${s.tracking ? ` ${esc(s.tracking)}` : ''} · 来自代收点 ${esc(nameOf(f, s.pointId))}</span></a>
+    <div class="item" data-bid="${esc(s.id)}">
+      <a class="item-title" href="#/ship/view/${encodeURIComponent(s.id)}"><span>${esc(F.shipName(s, f))}${s.tracking ? ` ${esc(s.tracking)}` : ''} · 来自 ${esc(nameOf(f, s.pointId))}</span></a>
       <div class="item-sub">发出：${esc(qtyText(f, s.qty))}</div>
       <button type="button" class="btn orange big block" data-all="${sid}">全部到达</button>
       <div class="btns">
@@ -1129,7 +1213,7 @@ views.arrival = async () => {
     ${list.length ? list.map(card).join('') : '<div class="card empty">没有待核对的到货</div>'}
     ${recent.length ? `<span class="label">最近到货</span>
       <div class="card rows">${recent.map((s) => `
-        <a class="row" href="#/ship/view/${encodeURIComponent(s.id)}"><span>${esc(F.shipName(s, f))}</span><span class="right">${esc(s.arrivedDate || '')} ›</span></a>`).join('')}</div>` : ''}`,
+        <a class="row" href="#/ship/view/${encodeURIComponent(s.id)}" data-bid="${esc(s.id)}"><span>${esc(F.shipName(s, f))}</span><span class="right">${esc(s.arrivedDate || '')} ›</span></a>`).join('')}</div>` : ''}`,
     bind() {
       $$('[data-all]').forEach((b) => b.addEventListener('click', () => arrive(f.byId[b.dataset.all], {})));
       $$('[data-alllost]').forEach((b) => b.addEventListener('click', () => {
@@ -1181,7 +1265,7 @@ async function shipView(id) {
     html: `
     <div class="card">
       ${kv('渠道', `${esc(nameOf(f, s.channelId))}`)}
-      ${s.carrier ? kv('带货人', esc(s.carrier)) : ''}
+      ${s.carrierId || s.carrier ? kv('带货人', esc(F.shipName(s, f))) : ''}
       ${kv('运费算法', BILLING[s.billing] || '')}
       ${kv('来自代收点', esc(nameOf(f, s.pointId)))}
       ${kv('发出日期', esc(s.date))}
@@ -1289,7 +1373,10 @@ function describeLog(l, f) {
   if (b.supplierId !== a.supplierId) ch.push(`供应商 ${nameOf(f, b.supplierId)} → ${nameOf(f, a.supplierId)}`);
   if (b.pointId !== a.pointId) ch.push(`代收点 ${nameOf(f, b.pointId)} → ${nameOf(f, a.pointId)}`);
   if (b.date !== a.date) ch.push(`日期 ${b.date || '空'} → ${a.date || '空'}`);
-  if ((b.carrier || '') !== (a.carrier || '')) ch.push(`带货人 ${b.carrier || '空'} → ${a.carrier || '空'}`);
+  if (l.type === 'order' && (b.note || '') !== (a.note || '')) ch.push(`备注 ${b.note || '空'} → ${a.note || '空'}`);
+  if ((b.carrier || '') !== (a.carrier || '') || (b.carrierId || '') !== (a.carrierId || '')) {
+    ch.push(`带货人 ${nameOf(f, b.carrierId) !== '（已删除）' ? nameOf(f, b.carrierId) : b.carrier || '空'} → ${nameOf(f, a.carrierId) !== '（已删除）' ? nameOf(f, a.carrierId) : a.carrier || '空'}`);
+  }
   if (b.channelId !== a.channelId) ch.push(`渠道 ${nameOf(f, b.channelId)} → ${nameOf(f, a.channelId)}`);
   if ((b.kg ?? null) !== (a.kg ?? null)) ch.push(`公斤 ${b.kg ?? '空'} → ${a.kg ?? '空'}`);
   if ((b.pricePerKg ?? null) !== (a.pricePerKg ?? null) || (b.currency && b.currency !== a.currency)) {
@@ -1327,6 +1414,7 @@ async function orderView(idRaw) {
   if (!o || o.type !== 'order') throw new Error('这个订单不存在了');
   const s = o.shortageId ? f.byId[o.shortageId] : null;
   const src = o.resendOf ? f.byId[o.resendOf] : null;
+  const imgs = f.items.filter((x) => x.type === 'image' && x.orderId === o.id);
   const logs = (await db.logsFor([o.id], (l) => l.type === 'shortage' && (l.after || l.before)?.orderId === o.id))
     .sort((a, b) => b.at.localeCompare(a.at) || b.seq - a.seq);
   const kv = (k, v) => `<div class="kv"><span>${k}</span><span>${v}</span></div>`;
@@ -1350,8 +1438,13 @@ async function orderView(idRaw) {
       ${src ? kv('补发自', `${esc(qtyText(f, src.qty))} 的少货`) : ''}
       ${trackingRow(o.tracking, `#/order/edit/${encodeURIComponent(o.id)}`)}
     </div>
+    ${o.note || imgs.length ? `<div class="card">
+      <span class="label">备注</span>
+      ${o.note ? `<div class="item-sub" style="color:var(--text)">${esc(o.note)}</div>` : ''}
+      ${imgs.length ? `<div class="thumbs">${imgs.map((x) => `<div class="thumb"><img src="${x.data}" alt="订单图片"></div>`).join('')}</div>` : ''}
+    </div>` : ''}
     <div class="btns">
-      <a class="btn" href="#/order/edit/${encodeURIComponent(o.id)}">${o.status === 'done' ? '修改单号/日期' : '修改'}</a>
+      <a class="btn" href="#/order/edit/${encodeURIComponent(o.id)}">${o.status === 'done' ? '修改单号/日期/备注' : '修改'}</a>
       ${o.status === 'transit' ? '<button type="button" class="btn orange" id="sign">已签收</button>' : ''}
       ${o.status === 'check' ? '<button type="button" class="btn" id="unsign">撤回签收</button>' : ''}
       ${o.status === 'done' ? '<button type="button" class="btn" id="uncheck">撤回核对</button>' : ''}
@@ -1361,6 +1454,7 @@ async function orderView(idRaw) {
     <div class="card">${logs.map((l) => `<div class="hint">${esc(describeLog(l, f))}</div>`).join('') || '<span class="muted">没有记录</span>'}</div>`,
     async bind() {
       bindTrackingButtons();
+      $$('.thumb img').forEach((im) => im.addEventListener('click', () => showImage(im.src)));
       const w = await who();
       $('#sign')?.addEventListener('click', async () => {
         await db.saveItem({ ...o, status: 'check', signedAt: nowISO() }, w);
@@ -1385,7 +1479,7 @@ async function orderView(idRaw) {
         if (!confirm('删除这个订单？（修改记录会保留）')) return;
         const puts = [];
         if (src && src.status === 'resent') puts.push({ ...src, status: 'open', resolution: null, resolvedAt: null });
-        await db.saveMany(puts, [o.id], w);
+        await db.saveMany(puts, [o.id, ...imgs.map((x) => x.id)], w);
         toast(src ? '已删除，原来的少货回到待处理' : '已删除');
         location.hash = '#/courier';
       });
@@ -1405,7 +1499,7 @@ views.pending = async () => {
     <div class="item">
       <a class="item-title" href="#/order/view/${encodeURIComponent(s.orderId)}">
         <span>${esc(nameOf(f, s.supplierId))}${o?.tracking ? ` · ${esc(o.tracking)}` : ''}</span><span class="tag">责任方：供应商</span></a>
-      <div class="item-sub">代收点 ${esc(nameOf(f, s.pointId))} 少收：${esc(qtyText(f, s.qty))}</div>
+      <div class="item-sub">${esc(nameOf(f, s.pointId))} 少收：${esc(qtyText(f, s.qty))}</div>
       <div class="btns">
         <button type="button" class="btn" data-open="resend-${sid}">补发（填新单号）</button>
         <button type="button" class="btn" data-open="refund-${sid}">退款（填金额）</button>
@@ -1544,7 +1638,7 @@ async function ledgerView(sid) {
     <small class="hint">还款后自动从人民币账户扣除。</small>
     <span class="label">明细</span>
     ${l.lines.length ? `<div class="card rows">${l.lines.map((x) => `
-      <a class="row" href="${x.href}"><span${x.pending ? ' style="color:var(--orange)"' : ''}>${esc(x.text)}<br><small class="hint">${esc(x.date || '')}</small></span>
+      <a class="row" href="${x.href}"${x.bid ? ` data-bid="${esc(x.bid)}"` : ''}><span${x.pending ? ' style="color:var(--orange)"' : ''}>${esc(x.text)}<br><small class="hint">${esc(x.date || '')}</small></span>
         <span class="right">${x.delta ? `${x.delta > 0 ? '+' : '−'}${fmtCNY(Math.abs(x.delta))}` : ''} ›</span></a>`).join('')}</div>`
       : '<div class="card empty">还没有记录</div>'}`,
   };
@@ -1619,7 +1713,7 @@ views.china = async (parts) => {
   const subM = per === 'all' ? '全部' : monthCN(per === 'last' ? pm : cm);
   const tab = (k, l) => `<a class="chip ${per === k ? 'on' : ''}" href="#/china/${k}" style="display:flex;align-items:center">${l}</a>`;
   return {
-    title: '中国货',
+    title: '中国店铺',
     sub: `销售与库存 · ${subM}`,
     nav: true,
     html: `
@@ -1636,123 +1730,287 @@ views.china = async (parts) => {
   };
 };
 
-// ---------- 巴西店铺：营业额与利润 ----------
-views.brazil = async (parts) => {
+// ---------- 巴西店铺：沿用旧记账器的版式，只换成暖棕色 ----------
+const SHOP_EXP = [['📦', '店铺打货'], ['🧾', '店铺开销'], ['🏡', '家庭开销'], ['👶', '宝宝开销'], ['🎮', '娱乐开销'], ['💱', M.FX_CAT]];
+const SHOP_INC = [['💰', '营业收入'], ['💵', '其他收入']];
+const SHOP_KIND = { expense: '支出', income: '收入', cash: '现金收入' };
+const SHOP = { type: 'expense', amt: '', date: null, sel: null, open: new Set(), inited: false };
+const fmtPt = (n) => Number(n || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const monthLabel = (k) => `${k.slice(0, 4)}年${Number(k.slice(5, 7))}月`;
+const localStamp = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+
+views.brazil = async () => {
   const f = await F.loadFlow();
-  const m = /^\d{4}-\d{2}$/.test(parts[1] || '') ? parts[1] : monthKey();
-  const r = M.monthReport(f, m);
-  const isCur = m === monthKey();
+  const rows = M.shopRows(f);
+  const cur = monthKey();
+  if (!SHOP.inited) { SHOP.sel = cur; SHOP.open.add(cur); SHOP.inited = true; }
+  const groups = {};
+  for (const r of rows) (groups[r.month] ||= []).push(r);
+  groups[cur] ||= [];
+  const keys = Object.keys(groups).sort().reverse();
+  const t = M.shopTotals(SHOP.sel ? groups[SHOP.sel] || [] : []);
+  const rep = M.monthReport(f, SHOP.sel || cur);
+  const dateText = (SHOP.date ? new Date(`${SHOP.date}T12:00:00`) : new Date()).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+  const rowHTML = (r) => {
+    const d = new Date(r.at);
+    const sign = r.kind === 'expense' ? '−' : '+';
+    return `<div class="sh-shell" data-bid="${esc(r.id)}"><button type="button" class="sh-del" data-del="${esc(r.id)}">删除</button>
+      <div class="sh-row"><div class="sh-icon">${r.icon}</div><div class="sh-main"><div class="sh-cat">${esc(r.cat)}</div>
+      <div class="sh-meta">一店 · ${SHOP_KIND[r.kind]} · ${d.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })} ${d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}${r.fx && r.rate ? ` · 汇率 ${num2(r.rate, 4)}` : ''}</div></div>
+      <div class="sh-money ${r.kind === 'expense' ? 'exp' : 'inc'}">${sign} R$ ${fmtPt(r.amount)}</div></div></div>`;
+  };
+  const hist = rows.length ? keys.map((k) => {
+    const opened = SHOP.open.has(k);
+    return `<section class="sh-month"><button type="button" class="sh-mhead" data-month="${k}"><span class="sh-mleft"><span>${monthLabel(k)}</span><span class="sh-msum">${groups[k].length}笔</span></span><span class="sh-marrow">${opened ? '⌄' : '›'}</span></button>
+      <div class="sh-mrecs" ${opened ? '' : 'hidden'}>${groups[k].map(rowHTML).join('')}</div></section>`;
+  }).join('') : '<div class="sh-empty">还没有记录<br>输入金额开始第一笔</div>';
   const kv = (k, v, style = '') => `<div class="kv" style="${style}"><span>${k}</span><span>${v}</span></div>`;
-  const months = [...new Set(f.items.filter((x) => x.type === 'revenue').map((x) => M.monthOf(x.date)))].filter((x) => x !== m).sort().reverse().slice(0, 12);
+  const repM = SHOP.sel || cur;
   return {
+    noHead: true,
     title: '巴西店铺',
-    sub: `营业额与利润 · ${isCur ? monthCN(m) : m}`,
     nav: true,
-    back: isCur ? null : ['#/brazil', '本月'],
     html: `
-    <div class="card cream">
-      <span class="label">巴西本地货营业额</span>
-      <span class="acct-n" style="font-size:36px">${fmtBRL(r.localRevenue)}</span>
-      ${kv('店铺总营业额', fmtBRL(r.revenue))}
-      ${kv('减：中国货估算', fmtBRL(r.chinaEstimate))}
+    <div class="sh-header">
+      <div><h1 class="sh-brand">巴西店铺</h1><div class="sh-sub">一店 · 记一笔 · 更清楚</div></div>
+      <div class="sh-dates"><div class="sh-date">${dateText}</div>
+        <button type="button" class="sh-link" id="dateToggle">${SHOP.date ? '📅 已自定义日期 · 修改' : '📅 自定义日期'}</button></div>
     </div>
-    ${isCur ? '<a class="btn orange big" href="#/revenue/new">录入今天营业额</a>' : ''}
+    <div class="sh-date-editor" id="dateEditor" hidden>
+      <input type="date" id="customDate" aria-label="选择记账日期" value="${SHOP.date || today()}">
+      <button type="button" id="applyDate">使用此日期</button>
+      <button type="button" id="resetDate">恢复今天</button>
+    </div>
+    <div class="sh-switch">
+      <button type="button" data-type="expense" class="${SHOP.type === 'expense' ? 'on' : ''}">− 支出</button>
+      <button type="button" data-type="income" class="${SHOP.type === 'income' ? 'on' : ''}">＋ 收入</button>
+      <button type="button" data-type="cash" class="${SHOP.type === 'cash' ? 'on' : ''}">＋ 现金收入</button>
+    </div>
+    <div class="sh-card">
+      <div class="sh-amount" id="shAmount">${esc(SHOP.amt)}</div>
+      <div class="sh-keys">
+        ${['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].map((k) => `<button type="button" class="sh-key" data-k="${k}">${k}</button>`).join('')}
+        <button type="button" class="sh-key" data-k="C">C</button><button type="button" class="sh-key" aria-hidden="true" style="visibility:hidden"></button>
+      </div>
+      <button type="button" class="sh-next" id="shNext" aria-label="选择类别">›</button>
+    </div>
+    <div class="sh-totals">
+      <div class="sh-total exp"><span>当前总支出</span><strong>R$ ${fmtPt(t.expense)}</strong></div>
+      <div class="sh-total inc"><span>当前总收入</span><strong>R$ ${fmtPt(t.income)}</strong></div>
+      <div class="sh-total cash"><span>当前总现金</span><strong>R$ ${fmtPt(t.cash)}</strong></div>
+    </div>
+    <div class="sh-section"><span>最近记录</span><span class="muted">左滑删除</span></div>
+    <div class="sh-history">${hist}</div>
+    <div class="sh-section"><span>${monthLabel(repM)} 利润</span><span class="muted">估算</span></div>
     <div class="card">
-      <span class="item-title">${isCur ? '本月' : `${m} `}利润（估算）</span>
-      ${kv('总营业额', fmtBRL(r.revenue))}
-      ${kv('店铺开支（不含中国货）', r.storeExp == null ? `<a href="#/settings/exp/${m}" style="color:var(--orange)">还没填 ›</a>` : `− ${fmtBRL(r.storeExp)}`)}
-      ${kv('中国货上架成本', `− ${fmtBRL(r.shelving)}`)}
-      ${kv('丢货损失', `− ${fmtBRL(r.loss)}`)}
-      ${kv('利润', fmtBRL(r.profit), 'border-top:1px solid rgba(255,255,255,.25);padding-top:8px;font-size:18px')}
-      ${r.why.length ? `<small class="hint warn">有成本待定（${esc(r.why.join('；'))}），补上后自动重算</small>` : ''}
+      ${kv('营业额（收入 + 现金收入）', `R$ ${fmtPt(rep.revenue)}`)}
+      ${kv('店铺开支（店铺打货 + 店铺开销）', `− R$ ${fmtPt(rep.storeExp)}`)}
+      ${kv('中国货上架成本', `− R$ ${fmtPt(rep.shelving)}`)}
+      ${kv('丢货损失', `− R$ ${fmtPt(rep.loss)}`)}
+      ${kv('利润', `R$ ${fmtPt(rep.profit)}`, 'border-top:1px solid rgba(255,255,255,.25);padding-top:8px;font-size:18px')}
+      <small class="hint">中国货估算 R$ ${fmtPt(rep.chinaEstimate)} · 巴西本地货营业额 R$ ${fmtPt(rep.localRevenue)}</small>
+      <small class="hint">巴币换汇开销 R$ ${fmtPt(rep.fx)} 不从利润里扣（中国货成本已按上架成本扣过）；家庭、宝宝、娱乐开销 R$ ${fmtPt(rep.otherExp)} 也不算店铺开支。</small>
+      ${rep.why.length ? `<small class="hint warn">有成本待定（${esc(rep.why.join('；'))}），补上后自动重算</small>` : ''}
     </div>
-    <span class="label">最近录入的总营业额</span>
-    ${r.revRows.length ? `<div class="card rows">${r.revRows.slice(0, 31).map((x) => `<a class="row" href="#/revenue/${encodeURIComponent(x.date)}"><span class="muted">${fmtMD(`${x.date}T12:00:00`)}</span><span><b>${fmtBRL(x.brl)}</b> ›</span></a>`).join('')}</div>`
-      : '<div class="card empty">还没有录入</div>'}
-    ${months.length ? `<span class="label">以前的月份</span><div class="chips">${months.map((x) => `<a class="chip" href="#/brazil/${x}" style="display:flex;align-items:center">${x}</a>`).join('')}</div>` : ''}`,
+    <div class="btns">
+      <a class="btn" href="#/shopimport">导入旧记账数据</a>
+      <button type="button" class="btn" id="csv">导出账单 CSV</button>
+    </div>`,
+    bind() {
+      const amtEl = $('#shAmount');
+      const show = () => { amtEl.textContent = SHOP.amt; };
+      $$('.sh-key').forEach((b) => b.addEventListener('click', () => {
+        const k = b.dataset.k;
+        if (!k) return;
+        if (k === 'C') SHOP.amt = '';
+        else SHOP.amt = (SHOP.amt + k).replace(/^0+(?=\d)/, '');
+        show();
+      }));
+      $$('.sh-switch button').forEach((b) => b.addEventListener('click', () => {
+        SHOP.type = b.dataset.type;
+        $$('.sh-switch button').forEach((x) => x.classList.toggle('on', x === b));
+      }));
+      $('#dateToggle').addEventListener('click', () => {
+        const ed = $('#dateEditor');
+        ed.hidden = !ed.hidden;
+        if (!ed.hidden) $('#customDate').value = SHOP.date || today();
+      });
+      $('#applyDate').addEventListener('click', () => {
+        const v = $('#customDate').value;
+        if (!v) return toast('请先选择日期');
+        SHOP.date = v;
+        toast('记账日期已设置');
+        render();
+      });
+      $('#resetDate').addEventListener('click', () => { SHOP.date = null; toast('已恢复今天'); render(); });
+      $$('[data-month]').forEach((b) => b.addEventListener('click', () => {
+        const k = b.dataset.month;
+        if (SHOP.open.has(k)) { SHOP.open.delete(k); if (SHOP.sel === k) SHOP.sel = null; } else { SHOP.open.add(k); SHOP.sel = k; }
+        render();
+      }));
+      $('#shNext').addEventListener('click', () => {
+        if (!(Number(SHOP.amt) > 0)) return toast('请先输入金额');
+        openShopSheet(f);
+      });
+      $$('[data-del]').forEach((b) => b.addEventListener('click', async () => {
+        const r = rows.find((x) => x.id === b.dataset.del);
+        if (!confirm(r?.fx ? '确定删除这笔巴币换汇开销吗？采购账户里的这一笔也会一起删掉（本来就是同一笔）。' : '确定删除这笔记录吗？')) return;
+        await db.deleteItem(b.dataset.del, await who());
+        toast('已删除');
+        render();
+      }));
+      bindShopSwipe();
+      $('#csv').addEventListener('click', () => exportShopCSV(rows));
+    },
   };
 };
 
-// 录入某天的总营业额（一天一条，再录就是修改）
-views.revenue = async (parts) => {
-  const date = parts[1] && parts[1] !== 'new' ? decodeURIComponent(parts[1]) : today();
-  const cur = await db.getItem(`rev-${date}`);
-  const fields = [
-    { k: 'date', label: '日期', type: 'date', req: true },
-    { k: 'brl', label: '店铺总营业额', type: 'num', unit: 'R$', req: true, hint: '包括中国货和巴西本地货' },
-    { k: 'note', label: '备注' },
-  ];
+function bindShopSwipe() {
+  $$('.sh-row').forEach((row) => {
+    let sx = 0;
+    let sy = 0;
+    let dx = 0;
+    let moving = false;
+    row.addEventListener('touchstart', (e) => { const t = e.touches[0]; sx = t.clientX; sy = t.clientY; dx = 0; moving = false; }, { passive: true });
+    row.addEventListener('touchmove', (e) => {
+      if (document.body.classList.contains('batch')) return;
+      const t = e.touches[0];
+      const x = t.clientX - sx;
+      const y = t.clientY - sy;
+      if (Math.abs(y) > Math.abs(x) && Math.abs(y) > 8) return;
+      if (Math.abs(x) > 8) { moving = true; dx = Math.max(-88, Math.min(0, x)); row.style.transform = `translateX(${dx}px)`; e.preventDefault(); }
+    }, { passive: false });
+    row.addEventListener('touchend', () => {
+      if (!moving) return;
+      row.classList.toggle('swiped', dx < -40);
+      row.style.transform = '';
+    }, { passive: true });
+  });
+}
+
+// 选类别的底部弹层（和旧记账器一样）；巴币换汇开销多问一个汇率
+function openShopSheet(f) {
+  const m = document.createElement('div');
+  m.className = 'sh-modal';
+  const close = () => m.parentNode && m.parentNode.removeChild(m);
+  const title = SHOP.type === 'expense' ? '选择支出类别' : SHOP.type === 'income' ? '选择收入类别' : '选择现金收入类别';
+  const arr = SHOP.type === 'expense' ? SHOP_EXP : SHOP_INC;
+  m.innerHTML = `<div class="sh-sheet"><div class="sh-handle"></div><h2>${title}</h2>
+    <div class="sh-grid">${arr.map(([i, c]) => `<button type="button" class="sh-catbtn" data-cat="${esc(c)}" data-icon="${i}"><span>${i}</span>${esc(c)}</button>`).join('')}</div></div>`;
+  m.addEventListener('click', (e) => { if (e.target === m) close(); });
+  document.body.appendChild(m);
+  const amount = Number(SHOP.amt);
+  const when = SHOP.date ? new Date(`${SHOP.date}T12:00:00`) : new Date();
+  const done = (msg) => { close(); SHOP.amt = ''; toast(msg); render(); };
+  m.querySelectorAll('[data-cat]').forEach((b) => b.addEventListener('click', async () => {
+    const cat = b.dataset.cat;
+    if (cat !== M.FX_CAT) {
+      await db.saveItem({ type: 'shopRec', kind: SHOP.type, cat, icon: b.dataset.icon, amount, account: '一店', date: when.toISOString() }, await who());
+      return done(`已记${SHOP_KIND[SHOP.type]} · ${cat}`);
+    }
+    const last = f.items.filter((x) => x.type === 'brlSpend').sort(byDateDesc)[0];
+    m.querySelector('.sh-sheet').innerHTML = `<div class="sh-handle"></div><h2>💱 ${M.FX_CAT}</h2>
+      <form class="form" id="fxForm">
+        <div class="kv"><span>换出去的巴币</span><span>R$ ${fmtPt(amount)}</span></div>
+        <label class="field">汇率：1 巴币 = ? 人民币<span class="inrow"><input name="rate" inputmode="decimal" autocomplete="off" value="${last?.rate ?? ''}"><span class="unit">元</span></span></label>
+        <small class="hint">这笔会同时出现在 采购账户 → 巴币开销 里，是同一条记录，不会记两遍；月报利润也不会扣它。</small>
+        <button class="btn orange big" type="submit">保存</button>
+      </form>`;
+    m.querySelector('#fxForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const rate = parseNum(e.target.rate.value);
+      if (!(rate > 0)) return alert('请填汇率');
+      if ((rate < 0.3 || rate > 5) && !confirm(`1 巴币 = ${rate} 元，看起来不太对（是不是填反了？）。仍然保存？`)) return;
+      await db.saveItem({ type: 'brlSpend', date: localStamp(when).slice(0, 10), at: localStamp(when), brl: amount, rate }, await who());
+      done(`已记支出 · ${M.FX_CAT}`);
+    });
+  }));
+}
+
+function exportShopCSV(rows) {
+  if (!rows.length) return toast('还没有账单可以导出');
+  const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [['日期', '时间', '账户', '类型', '类别', '金额(R$)']].concat(rows.slice().reverse().map((r) => {
+    const d = new Date(r.at);
+    return [d.toLocaleDateString('pt-BR'), d.toLocaleTimeString('pt-BR'), '一店', SHOP_KIND[r.kind], r.cat, Number(r.amount).toFixed(2)];
+  }));
+  const blob = new Blob([`﻿${lines.map((l) => l.map(q).join(',')).join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'Mailatu_一店_账单.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.parentNode.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  toast('账单已导出');
+}
+
+// ---------- 导入旧记账数据（旧记账器“导出备份 JSON”的文件）----------
+views.shopimport = async () => {
+  const last = await db.getKV('lastBackup');
   return {
-    title: cur ? '修改营业额' : '录入营业额',
+    title: '导入旧记账数据',
+    sub: '把旧记账器的账搬进巴西店铺',
     back: ['#/brazil', '巴西店铺'],
     html: `
-    <form id="f" class="card form">
-      ${fieldHTML(fields[0], date)}
-      ${fieldHTML(fields[1], cur?.brl)}
-      ${fieldHTML(fields[2], cur?.note)}
-      <button class="btn orange big" type="submit">保存</button>
-    </form>
-    ${cur ? `<button type="button" class="btn block danger" id="del">删除这天的营业额</button>
-      <small class="hint">创建：${esc(WHO[cur.createdBy] || '')} ${fmtTime(cur.createdAt)}；最后修改：${esc(WHO[cur.updatedBy] || '')} ${fmtTime(cur.updatedAt)}</small>` : ''}`,
+    <div class="card">
+      <span class="item-title">第 1 步：先备份本 App</span>
+      <span class="hint">导入只会添加记录，不会删掉现有的。但为了保险，先导出一份本 App 的备份。${last ? `上次导出：${fmtTime(last)}` : '你还没导出过备份。'}</span>
+      <button type="button" class="btn orange" id="bk">导出本 App 备份</button>
+    </div>
+    <div class="card">
+      <span class="item-title">第 2 步：在旧记账器里导出</span>
+      <span class="hint">打开旧记账器 → 底部“导出” → “导出备份 JSON”，存到“文件”App。旧记账器和它的数据都不会被改动。</span>
+    </div>
+    <div class="card">
+      <span class="item-title">第 3 步：选这个文件</span>
+      <label class="btn filebtn">选择旧记账器的备份文件<input type="file" accept=".json,application/json" id="oldFile"></label>
+      <div id="preview"></div>
+    </div>`,
     bind() {
-      $('#f_date').addEventListener('change', (e) => { if (e.target.value && e.target.value !== date) location.hash = `#/revenue/${e.target.value}`; });
-      $('#f').addEventListener('submit', async (e) => {
-        e.preventDefault();
+      $('#bk').addEventListener('click', () => doExport({ stay: true }));
+      $('#oldFile').addEventListener('change', async (e) => {
+        const file = e.target.files[0];
+        e.target.value = '';
+        if (!file) return;
+        let recs;
         try {
-          const d = readForm(e.target, fields);
-          if (!(d.brl >= 0)) throw new Error('请填营业额');
-          const id = `rev-${d.date}`;
-          const old = await db.getItem(id);
-          await db.saveItem({ ...(old || {}), id, type: 'revenue', ...d }, await who());
-          toast('已保存');
-          location.hash = M.monthOf(d.date) === monthKey() ? '#/brazil' : `#/brazil/${M.monthOf(d.date)}`;
-        } catch (err) { alert(err.message); }
-      });
-      $('#del')?.addEventListener('click', async () => {
-        if (!confirm(`删除 ${date} 的营业额？`)) return;
-        await db.deleteItem(cur.id, await who());
-        location.hash = '#/brazil';
+          const data = JSON.parse(await file.text());
+          recs = Array.isArray(data) ? data : data?.records;
+          if (!Array.isArray(recs)) throw new Error('这不是旧记账器导出的备份文件');
+        } catch (err) {
+          return alert(err instanceof SyntaxError ? '文件内容不是有效的备份' : err.message);
+        }
+        const ok = recs.filter((r) => r && ['expense', 'income', 'cash'].includes(r.type) && Number(r.amount) > 0 && !Number.isNaN(new Date(r.date).getTime()));
+        const bad = recs.length - ok.length;
+        const items = await db.allItems();
+        const have = new Set(items.map((x) => x.id));
+        const fresh = ok.filter((r) => !have.has(`shop-old-${r.id}`));
+        const sum = (k) => fresh.filter((r) => r.type === k).reduce((s, r) => s + Number(r.amount), 0);
+        const dates = fresh.map((r) => new Date(r.date)).sort((a, b) => a - b);
+        $('#preview').innerHTML = `
+          <div class="kv"><span>文件里的记录</span><span>${recs.length} 笔</span></div>
+          ${ok.length - fresh.length ? `<div class="kv"><span>以前导入过（跳过）</span><span>${ok.length - fresh.length} 笔</span></div>` : ''}
+          ${bad ? `<div class="kv"><span>看不懂的（跳过）</span><span>${bad} 笔</span></div>` : ''}
+          <div class="kv"><span>这次要导入</span><span>${fresh.length} 笔</span></div>
+          ${fresh.length ? `<div class="kv"><span>日期</span><span>${dates[0].toLocaleDateString('zh-CN')} ~ ${dates[dates.length - 1].toLocaleDateString('zh-CN')}</span></div>
+          <div class="kv"><span>支出</span><span>R$ ${fmtPt(sum('expense'))}</span></div>
+          <div class="kv"><span>收入</span><span>R$ ${fmtPt(sum('income'))}</span></div>
+          <div class="kv"><span>现金收入</span><span>R$ ${fmtPt(sum('cash'))}</span></div>
+          <button type="button" class="btn orange big" id="go">确认导入 ${fresh.length} 笔</button>` : ''}`;
+        $('#go')?.addEventListener('click', async () => {
+          if (!confirm(`确定导入 ${fresh.length} 笔旧记录？`)) return;
+          await db.saveMany(fresh.map((r) => ({
+            id: `shop-old-${r.id}`, type: 'shopRec', oldId: r.id, kind: r.type, cat: String(r.cat || ''), icon: String(r.icon || ''),
+            amount: Number(r.amount), account: r.account || '一店', date: new Date(r.date).toISOString(),
+          })), [], await who());
+          toast(`已导入 ${fresh.length} 笔`, 2500);
+          location.hash = '#/brazil';
+        });
       });
     },
   };
 };
-
-// 每月支出：总支出，其中中国货相关（汇款、还款、运费），自动带出可改
-async function expEditView(mRaw) {
-  const m = /^\d{4}-\d{2}$/.test(mRaw || '') ? mRaw : monthKey();
-  const f = await F.loadFlow();
-  const cur = f.byId[`exp-${m}`];
-  const auto = M.autoChinaExp(f, m);
-  const fields = [
-    { k: 'total', label: '这个月店铺总支出', type: 'num', unit: 'R$', req: true, hint: '所有开销加起来（房租、工资、进货、汇款等）' },
-    { k: 'china', label: '其中和中国货有关的', type: 'num', unit: 'R$', req: true, hint: `自动算的：换汇 ${fmtBRL(auto.spend)} + 巴币运费 ${fmtBRL(auto.freight)} = ${fmtBRL(auto.total)}，可以改` },
-    { k: 'note', label: '备注' },
-  ];
-  return {
-    title: `${m} 支出`,
-    back: ['#/settings/rates', '汇率和支出'],
-    html: `
-    <form id="f" class="card form">
-      ${fieldHTML(fields[0], cur?.total)}
-      ${fieldHTML(fields[1], cur?.china ?? auto.total)}
-      ${fieldHTML(fields[2], cur?.note)}
-      <small class="hint">月报里：店铺开支 = 总支出 − 中国货相关（中国货的成本另外按上架成本算，不重复扣）。</small>
-      <button class="btn orange big" type="submit">保存</button>
-    </form>`,
-    bind() {
-      $('#f').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        try {
-          const d = readForm(e.target, fields);
-          if (d.china > d.total) throw new Error('中国货相关的不能比总支出多');
-          await db.saveItem({ ...(cur || {}), id: `exp-${m}`, type: 'monthExp', month: m, ...d }, await who());
-          toast('已保存');
-          location.hash = '#/settings/rates';
-        } catch (err) { alert(err.message); }
-      });
-    },
-  };
-}
 
 views.settings = async (parts) => {
   const sub = parts[1];
@@ -1760,10 +2018,12 @@ views.settings = async (parts) => {
   if (sub === 'edit') return editView(parts[2], parts[3]);
   if (sub === 'rates') return ratesView();
   if (sub === 'rate') return rateEditView(parts[2]);
-  if (sub === 'exp') return expEditView(parts[2]);
+
   if (sub === 'opening') return openingView();
   if (sub === 'openstock') return openStockView(parts[2], parts[3]);
   if (sub === 'reminders') return remindersView();
+  if (sub === 'pin') return pinView(parts[2]);
+  if (sub === 'format') return formatView();
   if (sub === 'money') {
     return {
       title: '汇款进账户 / 借款 / 还款',
@@ -1783,7 +2043,7 @@ views.settings = async (parts) => {
   }
   if (sub === 'ledger') return views.ledger([]);
 
-  const [w, items, last] = await Promise.all([who(), db.allItems(), db.getKV('lastBackup')]);
+  const [w, items, last, pin, lb] = await Promise.all([who(), db.allItems(), db.getKV('lastBackup'), db.getKV('pin'), lastBatch()]);
   const cnt = (t) => items.filter((x) => x.type === t && x.active !== false).length;
   const row = (href, label, right = '') => `<a class="row" href="${href}"><span>${label}</span><span class="right">${right} ›</span></a>`;
   return {
@@ -1802,6 +2062,7 @@ views.settings = async (parts) => {
       ${row('#/settings/list/supplier', '供应商', cnt('supplier'))}
       ${row('#/settings/list/point', '代收点和我的代号', cnt('point'))}
       ${row('#/settings/list/channel', '发货渠道', cnt('channel'))}
+      ${row('#/settings/list/carrier', '带货人', cnt('carrier'))}
       ${row('#/settings/list/category', '参考价和单件重量', `${cnt('category')} 类`)}
       ${row('#/settings/opening', '期初库存和余额')}
     </div>
@@ -1815,9 +2076,20 @@ views.settings = async (parts) => {
       <button type="button" class="row" id="whoBtn"><span>本机记录人</span><span class="right">${WHO[w]} ›</span></button>
       ${row('#/settings/reminders', '提醒天数')}
     </div>
+    <span class="label">安全</span>
+    <div class="card rows">
+      ${row('#/settings/pin', '删除密码', pin ? '已设置' : '还没设置')}
+      ${lb ? `<button type="button" class="row" id="undoBatch"><span>撤销最近一次批量删除</span><span class="right">${lb.count} 条 · ${fmtMD(lb.at)} ›</span></button>`
+        : '<div class="row"><span class="muted">撤销最近一次批量删除</span><span class="right">没有（保留 7 天）</span></div>'}
+    </div>
+    <span class="label">危险操作</span>
+    <div class="card rows">
+      <a class="row" href="#/settings/format"><span style="color:#ff6b5e;font-weight:600">格式化</span><span class="right">›</span></a>
+    </div>
     <p class="foot">版本 ${VERSION}</p>`,
     bind() {
-      $('#exp').addEventListener('click', doExport);
+      $('#exp').addEventListener('click', () => doExport());
+      $('#undoBatch')?.addEventListener('click', undoBatch);
       $('#imp').addEventListener('click', () => $('#importFile').click());
       $('#whoBtn').addEventListener('click', async () => {
         const next = w === 'me' ? 'wife' : 'me';
@@ -1921,7 +2193,7 @@ async function editView(type, idRaw) {
 
 async function ratesView() {
   const rows = (await db.listType('rate')).sort((a, b) => b.month.localeCompare(a.month));
-  const exps = await db.listType('monthExp');
+
   const curM = monthKey();
   const has = rows.some((r) => r.month === curM);
   return {
@@ -1934,11 +2206,9 @@ async function ratesView() {
     ${rows.length ? `<div class="card rows">${rows.map((r) => `
       <a class="row" href="#/settings/rate/${r.month}"><span>${r.month}</span><span class="right">1 巴币 = ${num2(r.rate, 4)} 元 ›</span></a>`).join('')}</div>`
       : '<div class="card empty">还没有汇率</div>'}
-    <span class="label">每月支出（月报用）</span>
-    <div class="card rows">${[curM, prevMonth(curM)].concat(exps.map((x) => x.month)).filter((x, i, a) => a.indexOf(x) === i).sort().reverse().slice(0, 12).map((m) => {
-      const x = exps.find((e) => e.month === m);
-      return `<a class="row" href="#/settings/exp/${m}"><span>${m}</span><span class="right">${x ? `总 ${fmtBRL(x.total)} · 中国货 ${fmtBRL(x.china)}` : '还没填'} ›</span></a>`;
-    }).join('')}</div>`,
+    <span class="label">支出</span>
+    <p class="note">店铺的收入和支出在“巴西店铺”页记（和旧记账器一样）。月报自动从那里算，不用再在这里填。</p>
+    <a class="btn" href="#/brazil">去巴西店铺记账</a>`,
   };
 }
 
@@ -1997,10 +2267,10 @@ async function openingView() {
   const [cur, f] = await Promise.all([db.getKV('opening'), F.loadFlow()]);
   const openList = [
     ...f.openStocks.slice().sort(byCreated).map((s) => `
-      <div class="row"><a href="#/settings/openstock/${s.stage}/${encodeURIComponent(s.id)}">${s.stage === 'point' ? `代收点 ${esc(nameOf(f, s.pointId))}` : '巴西库存'} · ${esc(qtyText(f, s.qty))} ›<br><small class="hint">${esc(s.date || '')}${s.note ? ` · ${esc(s.note)}` : ''} · ${s.unitCost && Object.keys(s.qty).every((c) => s.unitCost[c] != null) ? '成本已填' : '成本待填'}</small></a>
+      <div class="row" data-bid="${esc(s.id)}"><a href="#/settings/openstock/${s.stage}/${encodeURIComponent(s.id)}">${s.stage === 'point' ? `${esc(nameOf(f, s.pointId))}` : '巴西库存'} · ${esc(qtyText(f, s.qty))} ›<br><small class="hint">${esc(s.date || '')}${s.note ? ` · ${esc(s.note)}` : ''} · ${s.unitCost && Object.keys(s.qty).every((c) => s.unitCost[c] != null) ? '成本已填' : '成本待填'}</small></a>
         <button type="button" class="btn danger" data-delopen="${esc(s.id)}">删除</button></div>`),
     ...f.shipments.filter((s) => s.opening).sort(byCreated).map((s) => `
-      <a class="row" href="#/ship/view/${encodeURIComponent(s.id)}"><span>巴西在途 · ${esc(F.shipName(s, f))} · ${esc(qtyText(f, s.qty))}<br><small class="hint">${esc(s.date || '')} · ${F.SHIP_STATUS[s.status]}</small></span><span class="right">›</span></a>`),
+      <a class="row" href="#/ship/view/${encodeURIComponent(s.id)}" data-bid="${esc(s.id)}"><span>巴西在途 · ${esc(F.shipName(s, f))} · ${esc(qtyText(f, s.qty))}<br><small class="hint">${esc(s.date || '')} · ${F.SHIP_STATUS[s.status]}</small></span><span class="right">›</span></a>`),
   ];
   const fields = [
     { k: 'date', label: '期初日期', type: 'date', req: true, hint: '从这一天开始用本 App 记账' },
@@ -2138,7 +2408,7 @@ async function remindersView() {
 }
 
 // ---------- 备份 ----------
-async function doExport() {
+async function doExport(opts = {}) {
   const data = await db.exportAll();
   const d = new Date();
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
@@ -2150,7 +2420,7 @@ async function doExport() {
       await navigator.share({ files: [file] });
       done = true;
     } catch (err) {
-      if (err.name === 'AbortError') return toast('已取消');
+      if (err.name === 'AbortError') { toast('已取消'); return false; }
     }
   }
   if (!done) {
@@ -2165,7 +2435,8 @@ async function doExport() {
   }
   await db.setKV('lastBackup', new Date().toISOString());
   toast('已导出。建议存到「文件」App 的固定文件夹');
-  render();
+  if (!opts.stay) render();
+  return true;
 }
 
 async function doImport(file) {
@@ -2183,6 +2454,284 @@ async function doImport(file) {
   }
 }
 
+// ---------- 删除密码：只存加密后的结果（PBKDF2），不存明文 ----------
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const validPin = (s) => /^\d{4,6}$/.test(s);
+
+async function pinHash(pin, salt, iter) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveBits']);
+  return b64(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' }, key, 256));
+}
+
+async function savePin(pin) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iter = 150000;
+  await db.setKV('pin', { salt: b64(salt), iter, hash: await pinHash(pin, salt, iter), at: nowISO() });
+}
+
+async function checkPin(pin) {
+  const p = await db.getKV('pin');
+  if (!p || !validPin(pin || '')) return false;
+  return (await pinHash(pin, unb64(p.salt), p.iter)) === p.hash;
+}
+
+const FORGOT_PIN = '忘了密码没有办法找回（App 里只存加密后的结果，谁也算不回原来的数字）。忘了的话只能清空本机数据：iPhone「设置 → Safari → 高级 → 网站数据」删除本网站的数据，或者删掉主屏幕上的 App 图标再重新添加。清空后用导出过的备份文件“导入备份”恢复。所以请经常导出备份。';
+
+async function pinView(next) {
+  const has = !!(await db.getKV('pin'));
+  const pinInput = (name, label) => `<label class="field">${label}<input name="${name}" type="password" inputmode="numeric" autocomplete="off" maxlength="6"></label>`;
+  return {
+    title: has ? '修改删除密码' : '设置删除密码',
+    sub: '批量删除和格式化时要输入',
+    back: ['#/settings', '设置'],
+    html: `
+    ${next === 'format' && !has ? '<div class="card"><span class="hint warn">格式化之前要先设置密码。</span></div>' : ''}
+    <form id="f" class="card form">
+      ${has ? pinInput('old', '现在的密码') : ''}
+      ${pinInput('p1', `${has ? '新' : ''}密码（4 到 6 位数字）`)}
+      ${pinInput('p2', '再输一次')}
+      <button class="btn orange big" type="submit">保存</button>
+    </form>
+    <div class="card"><span class="item-title">忘记密码怎么办</span><span class="hint">${FORGOT_PIN}</span></div>`,
+    bind() {
+      $('#f').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fm = e.target;
+        if (has && !(await checkPin(fm.old.value))) return alert('现在的密码不对');
+        if (!validPin(fm.p1.value)) return alert('密码要 4 到 6 位数字');
+        if (fm.p1.value !== fm.p2.value) return alert('两次输入的不一样');
+        await savePin(fm.p1.value);
+        toast('密码已保存');
+        location.hash = next === 'format' ? '#/settings/format' : '#/settings';
+      });
+    },
+  };
+}
+
+// 弹出输入密码的确认框，返回输入的密码；取消返回 null
+function askPin(title, msg, okText = '确认删除', extra = '') {
+  return new Promise((resolve) => {
+    const m = document.createElement('div');
+    m.className = 'sh-modal';
+    m.innerHTML = `<form class="sh-sheet form" id="pinAsk"><div class="sh-handle"></div><h2>${esc(title)}</h2>
+      <span class="hint">${esc(msg)}</span>${extra}
+      <label class="field">密码<input name="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="6"></label>
+      <button class="btn danger-fill big" type="submit">${esc(okText)}</button>
+      <button class="btn block" type="button" id="pinCancel">取消</button></form>`;
+    const close = (v) => { if (m.parentNode) m.parentNode.removeChild(m); resolve(v); };
+    m.addEventListener('click', (e) => { if (e.target === m) close(null); });
+    document.body.appendChild(m);
+    m.querySelector('#pinCancel').addEventListener('click', () => close(null));
+    m.querySelector('#pinAsk').addEventListener('submit', (e) => { e.preventDefault(); close({ pin: e.target.pin.value, form: e.target }); });
+    setTimeout(() => m.querySelector('[name=pin]').focus(), 50);
+  });
+}
+
+// ---------- 批量删除：长按页面标题 2 秒才出现 ----------
+const BATCH = { on: false, sel: new Set(), onClick: null };
+
+function teardownBatch() {
+  BATCH.on = false;
+  BATCH.sel.clear();
+  document.body.classList.remove('batch');
+  const bar = $('#batchBar');
+  if (bar) bar.parentNode.removeChild(bar);
+  if (BATCH.onClick) { $('#main').removeEventListener('click', BATCH.onClick, true); BATCH.onClick = null; }
+}
+
+function setupBatch() {
+  teardownBatch();
+  if (!$$('[data-bid]').length) return;
+  const h1 = $('#main h1');
+  if (!h1) return;
+  h1.classList.add('holdable');
+  let timer = null;
+  const begin = () => { clearTimeout(timer); timer = setTimeout(showBatchEntry, 2000); };
+  const cancel = () => clearTimeout(timer);
+  h1.addEventListener('touchstart', begin, { passive: true });
+  h1.addEventListener('mousedown', begin);
+  ['touchend', 'touchmove', 'touchcancel', 'mouseup', 'mouseleave'].forEach((ev) => h1.addEventListener(ev, cancel));
+  h1.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+
+function showBatchEntry() {
+  if ($('#batchEntry') || BATCH.on) return;
+  const h1 = $('#main h1');
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.id = 'batchEntry';
+  b.className = 'btn danger block';
+  b.textContent = '批量删除';
+  (h1.closest('.head, .sh-header') || h1).insertAdjacentElement('afterend', b);
+  if (navigator.vibrate) navigator.vibrate(30);
+  b.addEventListener('click', () => { b.parentNode.removeChild(b); enterBatch(); });
+}
+
+function enterBatch() {
+  BATCH.on = true;
+  document.body.classList.add('batch');
+  const bar = document.createElement('div');
+  bar.id = 'batchBar';
+  bar.className = 'batchbar';
+  bar.innerHTML = `<button type="button" class="btn" id="bAll">全选</button>
+    <button type="button" class="btn danger-fill" id="bDel">删除所选（0）</button>
+    <button type="button" class="btn" id="bQuit">取消</button>`;
+  document.body.appendChild(bar);
+  const count = () => { $('#bDel').textContent = `删除所选（${BATCH.sel.size}）`; };
+  BATCH.onClick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const el = e.target.closest('[data-bid]');
+    if (!el) return;
+    const id = el.dataset.bid;
+    if (BATCH.sel.has(id)) BATCH.sel.delete(id); else BATCH.sel.add(id);
+    el.classList.toggle('picked', BATCH.sel.has(id));
+    count();
+  };
+  $('#main').addEventListener('click', BATCH.onClick, true);
+  $('#bAll').addEventListener('click', () => {
+    const all = $$('[data-bid]');
+    const every = all.every((el) => BATCH.sel.has(el.dataset.bid));
+    all.forEach((el) => { if (every) BATCH.sel.delete(el.dataset.bid); else BATCH.sel.add(el.dataset.bid); el.classList.toggle('picked', !every); });
+    $$('.sh-mrecs').forEach((x) => { x.hidden = false; });
+    count();
+  });
+  $('#bQuit').addEventListener('click', teardownBatch);
+  $('#bDel').addEventListener('click', batchDelete);
+}
+
+// 删掉一条记录时连带要删或要改的：订单 → 它的图片、少货、补发单；补发单删了 → 原少货回到待处理
+function cascade(ids, f) {
+  const del = new Set(ids);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const x of f.items) {
+      if (del.has(x.id)) continue;
+      const hit = (x.type === 'image' && del.has(x.orderId)) || (x.type === 'shortage' && del.has(x.orderId))
+        || (x.type === 'order' && x.resendOf && del.has(x.resendOf));
+      if (hit) { del.add(x.id); grew = true; }
+    }
+  }
+  const puts = [];
+  for (const id of del) {
+    const x = f.byId[id];
+    if (x?.type === 'order' && x.resendOf && !del.has(x.resendOf)) {
+      const s = f.byId[x.resendOf];
+      if (s && s.status === 'resent') puts.push({ ...s, status: 'open', resolution: null, resolvedAt: null });
+    }
+  }
+  return { dels: [...del], puts };
+}
+
+async function batchDelete() {
+  const ids = [...BATCH.sel];
+  if (!ids.length) return toast('还没有选');
+  if (!(await db.getKV('pin'))) {
+    if (confirm('批量删除要先在设置里设一个密码。现在去设置？')) { teardownBatch(); location.hash = '#/settings/pin'; }
+    return;
+  }
+  const ans = await askPin(`将删除 ${ids.length} 条`, '删除前会自动在本机存一份“删除前备份”，7 天内可以在 设置 → 撤销最近一次批量删除 恢复。');
+  if (!ans) return;
+  if (!(await checkPin(ans.pin))) return alert('密码不对，没有删除');
+  if (!confirm(`再确认一次：删除这 ${ids.length} 条记录？`)) return;
+  const f = await F.loadFlow();
+  const { dels, puts } = cascade(ids, f);
+  await db.setKV('lastBatchDelete', {
+    at: nowISO(), count: ids.length,
+    deleted: dels.map((id) => f.byId[id]).filter(Boolean),
+    modified: puts.map((p) => f.byId[p.id]).filter(Boolean),
+  });
+  await db.saveMany(puts, dels, await who());
+  teardownBatch();
+  toast(`已删除 ${ids.length} 条`);
+  render();
+}
+
+const UNDO_DAYS = 7;
+async function lastBatch() {
+  const b = await db.getKV('lastBatchDelete');
+  if (!b) return null;
+  if (daysSince(b.at) >= UNDO_DAYS) { await db.setKV('lastBatchDelete', null); return null; }
+  return b;
+}
+
+async function undoBatch() {
+  const b = await lastBatch();
+  if (!b) return alert('没有可以撤销的批量删除（只保留 7 天）');
+  if (!confirm(`撤销 ${fmtTime(b.at)} 的批量删除，恢复 ${b.count} 条记录？`)) return;
+  await db.saveMany([...b.deleted, ...b.modified], [], await who());
+  await db.setKV('lastBatchDelete', null);
+  toast('已恢复');
+  render();
+}
+
+// ---------- 格式化 ----------
+const KEEP_TYPES = ['supplier', 'point', 'carrier', 'channel', 'category', 'rate', 'openStock'];
+const KEEP_KV = ['opening', 'who', 'pin', 'seeded', 'reminderDays', 'lastBackup'];
+
+async function formatView() {
+  if (!(await db.getKV('pin'))) {
+    return {
+      title: '格式化',
+      back: ['#/settings', '设置'],
+      html: `<div class="card"><span class="hint warn">格式化之前要先设置删除密码。</span></div>
+        <a class="btn orange big" href="#/settings/pin/format">去设置密码</a>`,
+    };
+  }
+  return {
+    title: '格式化',
+    sub: '危险操作，清掉的数据只能用备份文件恢复',
+    back: ['#/settings', '设置'],
+    html: `
+    <span class="label">选一种</span>
+    <div class="card rows">
+      <button type="button" class="row" data-mode="records"><span>只清空记录<br><small class="hint">订单、发货、销售、账目都清掉；保留供应商、代收点、带货人、渠道、各大类价格、汇率、期初余额和期初库存</small></span><span class="right" id="m_records"></span></button>
+      <button type="button" class="row" data-mode="all"><span>全部清空<br><small class="hint">回到刚装好的样子，连设置和密码都清掉</small></span><span class="right" id="m_all"></span></button>
+    </div>
+    <button type="button" class="btn orange big" id="step1" disabled>下一步：先导出备份</button>
+    <form id="step2" class="card form" hidden>
+      <span class="hint">备份已导出，请确认它存好了。</span>
+      <label class="field">删除密码<input name="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="6"></label>
+      <label class="field">手动输入“确认清空”四个字<input name="word" autocomplete="off"></label>
+      <button class="btn danger-fill big" type="submit">执行格式化</button>
+    </form>
+    <div class="card"><span class="item-title">忘记密码怎么办</span><span class="hint">${FORGOT_PIN}</span></div>`,
+    bind() {
+      let mode = null;
+      $$('[data-mode]').forEach((b) => b.addEventListener('click', () => {
+        mode = b.dataset.mode;
+        $('#m_records').textContent = mode === 'records' ? '✓ 已选' : '';
+        $('#m_all').textContent = mode === 'all' ? '✓ 已选' : '';
+        $('#step1').disabled = false;
+        $('#step2').hidden = true;
+      }));
+      $('#step1').addEventListener('click', async () => {
+        if (!mode) return;
+        const ok = await doExport({ stay: true });
+        if (ok) { $('#step2').hidden = false; $('#step2 [name=pin]').focus(); }
+      });
+      $('#step2').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (!(await checkPin(e.target.pin.value))) return alert('密码不对');
+        if (e.target.word.value.trim() !== '确认清空') return alert('请手动输入“确认清空”四个字');
+        if (mode === 'all') {
+          await db.formatData([], null);
+          await seedIfNeeded();
+        } else {
+          await db.formatData(KEEP_TYPES, KEEP_KV);
+        }
+        SHOP.inited = false;
+        SHOP.amt = '';
+        toast('已格式化', 2500);
+        location.hash = '#/home';
+        render();
+      });
+    },
+  };
+}
+
 // ---------- 路由 ----------
 async function render() {
   const parts = (location.hash.replace(/^#\/?/, '') || 'home').split('/');
@@ -2197,7 +2746,7 @@ async function render() {
   const head = `
     ${v.back ? `<a class="back" href="${v.back[0]}">‹ ${esc(v.back[1])}</a>` : ''}
     <div class="head"><h1>${esc(v.title)}</h1>${v.sub ? `<div class="sub">${esc(v.sub)}</div>` : ''}</div>`;
-  $('#main').innerHTML = head + v.html;
+  $('#main').innerHTML = (v.noHead ? '' : head) + v.html + (v.nav ? '' : '<a class="btn home block" href="#/home">返回主页</a>');
   $('#main').classList.toggle('fill', !!v.fill);
   document.title = `${v.title} · Mailatu 采购`;
   const nav = $('#nav');
@@ -2205,7 +2754,8 @@ async function render() {
   document.body.classList.toggle('has-nav', !!v.nav);
   const tab = tabOf[parts[0]] || 'home';
   $$('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
-  v.bind?.();
+  await v.bind?.();
+  setupBatch();
   if (render.lastHash !== location.hash) window.scrollTo(0, 0);
   render.lastHash = location.hash;
 }
@@ -2236,9 +2786,22 @@ function setupSW() {
   });
 }
 
+// 旧版本的数据换成新格式（只做一次也没关系，重复做不会出错）
+async function migrate() {
+  // 0.6.0 的“每日营业额”换成巴西店铺账里的“营业收入”
+  const revs = await db.listType('revenue');
+  if (revs.length) {
+    await db.saveMany(revs.map((r) => ({
+      id: `shop-rev-${r.date}`, type: 'shopRec', kind: 'income', cat: '营业收入', icon: '💰', amount: r.brl || 0, account: '一店',
+      date: new Date(`${r.date}T12:00:00`).toISOString(),
+    })), revs.map((r) => r.id), 'me');
+  }
+}
+
 async function start() {
   try {
     await seedIfNeeded();
+    await migrate();
     navigator.storage?.persist?.().catch(() => {});
   } catch (err) {
     $('#main').innerHTML = `<div class="card empty">无法打开本机数据库：${esc(err.message)}<br>如果在无痕浏览模式，请换普通模式。</div>`;

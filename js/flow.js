@@ -24,7 +24,7 @@ export async function loadFlow() {
 }
 
 // 一批货的称呼：人带就是带货人的名字，其他是渠道名
-export const shipName = (sh, f) => sh.carrier || f.byId[sh.channelId]?.name || '（已删除）';
+export const shipName = (sh, f) => (sh.carrierId && f.byId[sh.carrierId]?.name) || sh.carrier || f.byId[sh.channelId]?.name || '（已删除）';
 
 export const SHIP_STATUS = { transit: '运往巴西', check: '到了待核对', done: '已到货' };
 
@@ -161,7 +161,7 @@ export function flowReminders(f, days) {
     const oldest = arr.find((lot) => sumQty(lot.qty) > 0);
     if (!oldest) continue;
     const n = daysAgo(oldest.at);
-    if (n >= days.atPoint) tips.push({ text: `代收点 ${name(pid)} 有货放了 ${n} 天还没发出`, href: `#/sendout/${encodeURIComponent(pid)}`, warn: true });
+    if (n >= days.atPoint) tips.push({ text: `${name(pid)} 有货放了 ${n} 天还没发出`, href: `#/sendout/${encodeURIComponent(pid)}`, warn: true });
   }
   // 少货超过几天还没处理
   for (const sh of f.shortages.filter((x) => x.status === 'open')) {
@@ -170,7 +170,7 @@ export function flowReminders(f, days) {
   }
   // 发往巴西的批次
   for (const sh of f.shipments) {
-    const label = `${shipName(sh, f)}（${sh.date}，代收点 ${name(sh.pointId)}）`;
+    const label = `${shipName(sh, f)}（${sh.date}，${name(sh.pointId)}）`;
     if (sh.status === 'transit' && !sh.tracking && daysAgo(sh.date) >= days.noTracking) {
       tips.push({ text: `${label} 发出 ${daysAgo(sh.date)} 天还没填单号或航班号`, href: `#/ship/edit/${encodeURIComponent(sh.id)}`, warn: true });
     }
