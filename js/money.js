@@ -1,0 +1,249 @@
+// 钱和成本的计算（不画界面）
+// 订单货款：order {pay: 'paid'|'unpaid', amount 货款(人民币，null=待定), paid 下单时已付, payMethod, unitCost{大类:每件人民币}}
+// loan：向个人借入 {date, amount, note}（人民币账户 +，个人垫资 +）
+// supplierTx：供应商账手记 {supplierId, kind: pay 付款 | deduct 扣款/优惠 | refund 退款到账户, amount, method, date, note}
+import * as F from './flow.js';
+
+export const PAY_METHOD = { wechat: '微信', alipay: '支付宝' };
+export const TX_KIND = { pay: '付款', deduct: '扣款 / 优惠', refund: '退款到人民币账户' };
+
+const r2 = (n) => Math.round(n * 100) / 100;
+export const monthOf = (d) => (d || '').slice(0, 7);
+
+export function rateMap(f) {
+  const m = {};
+  for (const x of f.items) if (x.type === 'rate') m[x.month] = x.rate;
+  return m;
+}
+
+// ---------- 货款 ----------
+// 订单每件货款（人民币）{大类: 单价}；待定返回 null
+export function orderUnitCost(o, f, depth = 0) {
+  if (!o || depth > 5) return null;
+  if (o.resendOf) {
+    const s = f.byId[o.resendOf];
+    return s ? orderUnitCost(f.byId[s.orderId], f, depth + 1) : null;
+  }
+  const cats = Object.keys(o.qty || {});
+  if (o.unitCost && cats.every((c) => o.unitCost[c] != null)) return o.unitCost;
+  if (o.amount == null) return null;
+  const rp = (c) => f.byId[c]?.refPrice;
+  const useRef = cats.every((c) => rp(c) > 0);
+  const w = (c) => (useRef ? rp(c) : 1);
+  const tot = cats.reduce((s, c) => s + o.qty[c] * w(c), 0);
+  if (!tot) return null;
+  return Object.fromEntries(cats.map((c) => [c, (o.amount * w(c)) / tot]));
+}
+
+// 货款按哪个月的汇率换算：订单（补发按原订单）的发出日期
+function goodsMonth(o, f) {
+  if (o.resendOf) {
+    const s = f.byId[o.resendOf];
+    const orig = s && f.byId[s.orderId];
+    if (orig) return monthOf(orig.date);
+  }
+  return monthOf(o.date);
+}
+
+// 代收点一批货（订单或期初库存）里某大类每件货款 {cny, month}；不知道返回 {why}
+function lotUnit(srcId, cat, f) {
+  const x = f.byId[srcId];
+  if (!x) return { why: '来源记录被删除了' };
+  if (x.type === 'openStock') {
+    const u = x.unitCost?.[cat];
+    return u == null ? { why: '期初代收点库存的货款没填' } : { cny: u, month: monthOf(x.date) };
+  }
+  const uc = orderUnitCost(x, f);
+  if (!uc || uc[cat] == null) return { why: `${f.byId[x.supplierId]?.name || ''} 的货款待定` };
+  return { cny: uc[cat], month: goodsMonth(x, f) };
+}
+
+// 每件的分摊重量（填了单件重量按重量，否则按件数）
+function weightFn(qty, f) {
+  const cats = Object.keys(qty || {});
+  const useW = cats.every((c) => f.byId[c]?.unitWeight > 0);
+  return (c) => (useW ? f.byId[c].unitWeight : 1);
+}
+
+// ---------- 一批货到巴西的成本（巴币） ----------
+// 返回 {per: {大类: {n 到达, lost, goodsUnit, freightUnit, unit}}, why[], pending, arrivedCost, loss, freightBRL, goodsBRL}
+export function shipmentCost(sh, f, ctx = {}) {
+  const rates = ctx.rates || rateMap(f);
+  const alloc = ctx.alloc || F.pointLots(f).alloc;
+  const why = new Set();
+  const cats = Object.keys(sh.qty || {});
+  const conv = (cny, month) => {
+    const r = rates[month];
+    if (!(r > 0)) { why.add(`${month || '?'} 的汇率没填`); return null; }
+    return cny / r;
+  };
+  // 货款：每个大类换成巴币的合计；有一部分不知道就是 null
+  const goods = Object.fromEntries(cats.map((c) => [c, 0]));
+  const add = (c, v) => { goods[c] = goods[c] == null || v == null ? null : goods[c] + v; };
+  if (sh.opening) {
+    for (const c of cats) {
+      const u = sh.goodsUnitCost?.[c];
+      if (u == null) { why.add('期初在途的货款没填'); add(c, null); } else add(c, conv(u * sh.qty[c], monthOf(sh.date)));
+    }
+  } else {
+    const got = {};
+    for (const a of alloc[sh.id] || []) {
+      const lu = lotUnit(a.src, a.cat, f);
+      F.addQty(got, { [a.cat]: a.n });
+      if (lu.why) { why.add(lu.why); add(a.cat, null); } else add(a.cat, conv(lu.cny * a.n, lu.month));
+    }
+    for (const c of cats) if ((got[c] || 0) < sh.qty[c]) { why.add('代收点库存对不上'); add(c, null); }
+  }
+  // 运费换成巴币
+  const fr = F.shipmentFreight(sh, f);
+  let freightBRL = null;
+  if (fr.pending) why.add('运费没填');
+  else freightBRL = fr.currency === 'CNY' ? conv(fr.amount, monthOf(sh.date)) : fr.amount;
+  const w = weightFn(sh.qty, f);
+  const recv = sh.status === 'done' ? sh.received || {} : sh.qty;
+  const lost = sh.status === 'done' ? sh.lost || {} : {};
+  const sentW = cats.reduce((s, c) => s + sh.qty[c] * w(c), 0);
+  const recvW = cats.reduce((s, c) => s + (recv[c] || 0) * w(c), 0);
+  const per = {};
+  let arrivedCost = 0;
+  let loss = 0;
+  for (const c of cats) {
+    const goodsUnit = goods[c] == null ? null : goods[c] / sh.qty[c];
+    let freightUnit = null;
+    if (freightBRL != null) {
+      if (sh.billing === 'arrived') freightUnit = recvW ? (freightBRL * w(c)) / recvW : 0;
+      else freightUnit = sentW ? (freightBRL * w(c)) / sentW : 0;
+    }
+    const unit = goodsUnit == null || freightUnit == null ? null : goodsUnit + freightUnit;
+    const n = recv[c] || 0;
+    const l = lost[c] || 0;
+    per[c] = { n, lost: l, goodsUnit, freightUnit, unit };
+    arrivedCost = arrivedCost == null || (n && unit == null) ? null : arrivedCost + n * (unit || 0);
+    const lu = sh.billing === 'arrived' ? goodsUnit : unit;
+    loss = loss == null || (l && lu == null) ? null : loss + l * (lu || 0);
+  }
+  const goodsBRL = cats.every((c) => goods[c] != null) ? cats.reduce((s, c) => s + goods[c], 0) : null;
+  return {
+    per, why: [...why], pending: why.size > 0,
+    arrivedCost: arrivedCost == null ? null : r2(arrivedCost),
+    loss: loss == null ? null : r2(loss),
+    freightBRL: freightBRL == null ? null : r2(freightBRL),
+    goodsBRL: goodsBRL == null ? null : r2(goodsBRL),
+  };
+}
+
+// ---------- 巴西库存的平均到店成本 ----------
+// 到货即入库：每类 = 所有到货（和期初巴西库存）的加权平均
+// 返回 {大类: {qty, known 已知成本的件数, cost 已知部分总成本, avg}}, 以及 pendingShipments 有待定的批次
+export function brazilCost(f) {
+  const ctx = { rates: rateMap(f), alloc: F.pointLots(f).alloc };
+  const out = {};
+  const pendingShipments = [];
+  const put = (c, n, unit) => {
+    const x = (out[c] ||= { qty: 0, known: 0, cost: 0 });
+    x.qty += n;
+    if (unit != null) { x.known += n; x.cost += n * unit; }
+  };
+  for (const sh of f.shipments) {
+    if (sh.status !== 'done') continue;
+    const sc = shipmentCost(sh, f, ctx);
+    if (sc.pending) pendingShipments.push({ sh, why: sc.why });
+    for (const [c, p] of Object.entries(sc.per)) if (p.n) put(c, p.n, p.unit);
+  }
+  for (const s of f.openStocks) {
+    if (s.stage !== 'brazil') continue;
+    for (const [c, n] of Object.entries(s.qty || {})) put(c, n, s.unitCost?.[c] ?? null);
+  }
+  for (const x of Object.values(out)) x.avg = x.known ? r2(x.cost / x.known) : null;
+  return { per: out, pendingShipments };
+}
+
+// ---------- 采购账户 ----------
+// 人民币账户的每一笔进出 [{date, amount(+进 -出), text, href}]
+export function cnyMoves(f, excludeId = null) {
+  const name = (id) => f.byId[id]?.name || '（已删除）';
+  const enc = encodeURIComponent;
+  const mv = [];
+  for (const x of f.items) {
+    if (x.id === excludeId) continue;
+    if (x.type === 'cnyIn') {
+      mv.push({ date: x.date, amount: (x.amount || 0) - (x.repay || 0), text: `注入采购资金${x.repay ? `（共 ¥${x.amount}，其中还垫资 ¥${x.repay}）` : ''}${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/cny/edit/${enc(x.id)}` });
+    } else if (x.type === 'loan') {
+      mv.push({ date: x.date, amount: x.amount || 0, text: `向个人借入${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/loan/edit/${enc(x.id)}` });
+    } else if (x.type === 'order' && x.pay === 'paid' && x.paid > 0) {
+      mv.push({ date: x.date, amount: -x.paid, text: `货款 · ${name(x.supplierId)}（${PAY_METHOD[x.payMethod] || ''}）`, href: `#/order/view/${enc(x.id)}` });
+    } else if (x.type === 'supplierTx' && x.kind !== 'deduct') {
+      const sign = x.kind === 'pay' ? -1 : 1;
+      mv.push({ date: x.date, amount: sign * (x.amount || 0), text: `${x.kind === 'pay' ? '付货款' : '供应商退款'} · ${name(x.supplierId)}${x.method ? `（${PAY_METHOD[x.method]}）` : ''}`, href: `#/ledger/tx/${enc(x.id)}` });
+    } else if (x.type === 'shortage' && x.status === 'refunded' && x.resolution?.method === 'account') {
+      mv.push({ date: (x.resolvedAt || '').slice(0, 10), amount: x.resolution.amount || 0, text: `少货退款 · ${name(x.supplierId)}`, href: `#/ledger/s/${enc(x.supplierId)}` });
+    } else if (x.type === 'shipment') {
+      const fr = paidFreight(x, f);
+      if (fr && fr.currency === 'CNY') mv.push({ date: x.date, amount: -fr.amount, text: `人民币运费 · ${name(x.channelId)}`, href: `#/ship/view/${enc(x.id)}` });
+    }
+  }
+  return mv.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+}
+
+// 已经要付的运费：按发出重量的填了就算；按到达重量的到货核对后才算
+export function paidFreight(sh, f) {
+  if (sh.billing === 'arrived' && sh.status !== 'done') return null;
+  const fr = F.shipmentFreight(sh, f);
+  return fr.pending || !fr.amount ? null : fr;
+}
+
+export function accountState(f, opening, excludeId = null) {
+  let cny = opening?.cny ?? 0;
+  let debt = opening?.debt ?? 0;
+  for (const m of cnyMoves(f, excludeId)) cny += m.amount;
+  for (const x of f.items) {
+    if (x.id === excludeId) continue;
+    if (x.type === 'cnyIn') debt -= x.repay || 0;
+    if (x.type === 'loan') debt += x.amount || 0;
+  }
+  return { hasOpening: !!opening, cny: r2(cny), debt: r2(debt) };
+}
+
+// ---------- 供应商账 ----------
+// delta：正数 = 我欠供应商的变多；负数 = 变少（或供应商欠我）
+export function supplierLedger(f, sid) {
+  const enc = encodeURIComponent;
+  const lines = [];
+  let pending = 0;
+  for (const o of f.orders) {
+    if (o.supplierId !== sid || o.resendOf) continue;
+    const href = `#/order/view/${enc(o.id)}`;
+    const pcs = F.sumQty(o.qty);
+    if (o.amount == null) {
+      pending++;
+      lines.push({ date: o.date, delta: 0, text: `货款待定 · ${pcs} 件${o.tracking ? ` · ${o.tracking}` : ''}`, href, pending: true });
+    } else {
+      lines.push({ date: o.date, delta: o.amount, text: `货款 · ${pcs} 件${o.tracking ? ` · ${o.tracking}` : ''}`, href });
+    }
+    if (o.pay === 'paid' && o.paid > 0) lines.push({ date: o.date, delta: -o.paid, text: `下单时付款（${PAY_METHOD[o.payMethod] || ''}）`, href });
+  }
+  for (const s of f.shortages) {
+    if (s.supplierId !== sid || s.status !== 'refunded') continue;
+    const r = s.resolution || {};
+    const date = (s.resolvedAt || '').slice(0, 10);
+    const href = `#/order/view/${enc(s.orderId)}`;
+    if (r.method === 'account') lines.push({ date, delta: 0, text: `少货退款 ¥${r.amount} 已退回人民币账户（不影响欠款）`, href });
+    else lines.push({ date, delta: -(r.amount || 0), text: r.method === 'unpaid' ? '少货退款：货款直接少付' : '少货退款：挂账抵下次货款', href });
+  }
+  for (const x of f.items) {
+    if (x.type !== 'supplierTx' || x.supplierId !== sid) continue;
+    const sign = x.kind === 'refund' ? 1 : -1;
+    lines.push({ date: x.date, delta: sign * (x.amount || 0), text: `${TX_KIND[x.kind]}${x.method && x.kind !== 'deduct' ? `（${PAY_METHOD[x.method]}）` : ''}${x.note ? ` · ${x.note}` : ''}`, href: `#/ledger/tx/${enc(x.id)}` });
+  }
+  lines.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const balance = r2(lines.reduce((s, l) => s + l.delta, 0));
+  return { lines, balance, pending };
+}
+
+// ---------- 巴币：运费 ----------
+export function brlFreights(f) {
+  return f.shipments.map((sh) => ({ sh, fr: paidFreight(sh, f) }))
+    .filter((x) => x.fr && x.fr.currency === 'BRL')
+    .map(({ sh, fr }) => ({ date: sh.date, amount: fr.amount, sh }))
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+}
