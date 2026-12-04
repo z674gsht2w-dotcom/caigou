@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as F from './flow.js';
 import * as M from './money.js';
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -114,9 +114,10 @@ const ENT = {
       { k: 'name', label: '名称', req: true },
       { k: 'refPrice', label: '参考进货价', type: 'num', unit: '元/件', hint: '按整包填总成本时，用这个比例拆到各大类' },
       { k: 'unitWeight', label: '单件重量', type: 'num', unit: '克/件', hint: '每类称一次即可。混装运费、到达重量都按它分摊' },
+      { k: 'salePrice', label: '巴西批发价', type: 'num', unit: 'R$/件', hint: '中国货页估算销售额用：上架件数 × 批发价' },
       { k: 'note', label: '备注', type: 'textarea' },
     ],
-    sub: (x) => [x.refPrice != null ? `参考价 ¥${num2(x.refPrice)}` : '参考价未填', x.unitWeight != null ? `${num2(x.unitWeight, 0)} 克/件` : '重量未填', x.note].filter(Boolean).join(' · '),
+    sub: (x) => [x.refPrice != null ? `参考价 ¥${num2(x.refPrice)}` : '参考价未填', x.unitWeight != null ? `${num2(x.unitWeight, 0)} 克/件` : '重量未填', x.salePrice != null ? `批发价 R$${num2(x.salePrice)}` : '批发价未填', x.note].filter(Boolean).join(' · '),
   },
 };
 
@@ -134,10 +135,10 @@ const SEED = {
 const REMIND_DEF = { notReceived: 7, shortageEvery: 3, atPoint: 15, noTracking: 1, unsettledEvery: 3 };
 const REMIND_FIELDS = [
   { k: 'notReceived', label: '快递发出超过几天代收点没收到', unit: '天' },
-  { k: 'shortageEvery', label: '少货未处理，每几天提醒一次', unit: '天' },
+  { k: 'shortageEvery', label: '少货超过几天没处理', unit: '天' },
   { k: 'atPoint', label: '货在代收点超过几天没发出', unit: '天' },
   { k: 'noTracking', label: '发出超过几天没填单号或航班号', unit: '天' },
-  { k: 'unsettledEvery', label: '货到了没结算或没填运费，每几天提醒', unit: '天' },
+  { k: 'unsettledEvery', label: '货到了超过几天没填货款或运费', unit: '天' },
 ];
 
 async function who() { return db.getKV('who', 'me'); }
@@ -209,11 +210,12 @@ async function reminders() {
   ]);
   const of = (t) => items.filter((x) => x.type === t && x.active !== false);
   const curM = monthKey();
-  const tips = F.flowReminders(flow, { ...REMIND_DEF, ...days });
+  const rd = { ...REMIND_DEF, ...days };
+  const tips = F.flowReminders(flow, rd);
   // 货已经到代收点，货款还待定
   const nm = (id) => flow.byId[id]?.name || '?';
   for (const o of flow.orders) {
-    if (o.resendOf || o.amount != null || o.status !== 'done') continue;
+    if (o.resendOf || o.amount != null || o.status !== 'done' || (daysSince(o.checkedAt) ?? 0) < rd.unsettledEvery) continue;
     tips.push({ text: `${nm(o.supplierId)} ${o.tracking || ''} 的货已入库，货款还待定`, href: `#/order/edit/${encodeURIComponent(o.id)}`, warn: true });
   }
   // 到货了，成本还待定（运费没填的上面已经提醒过）
@@ -227,12 +229,16 @@ async function reminders() {
       if (m) missRates.add(m[1]);
     }
     const other = why.filter((w) => !/汇率没填|货款待定$/.test(w));
-    if (other.length) tips.push({ text: `${nm(sh.channelId)}（${sh.date}）到店成本待定：${other.join('；')}`, href: `#/ship/view/${encodeURIComponent(sh.id)}`, warn: true });
+    if (other.length) tips.push({ text: `${F.shipName(sh, flow)}（${sh.date}）到店成本待定：${other.join('；')}`, href: `#/ship/view/${encodeURIComponent(sh.id)}`, warn: true });
   }
   for (const m of [...missRates].sort()) tips.push({ text: `${m} 的汇率没填，那个月的货款或运费换不成巴币`, href: '#/settings/rates', warn: true });
   if (!isStandalone()) tips.push({ text: '用 Safari「分享 → 添加到主屏幕」，以后从主屏幕图标打开（数据更安全，断网也能用）' });
   if (!opening) tips.push({ text: '还没填期初余额', href: '#/settings/opening' });
   if (!rates.some((r) => r.month === curM)) tips.push({ text: `本月（${curM}）汇率还没填`, href: '#/settings/rates' });
+  const pm = prevMonth(curM);
+  if (of('revenue').some((x) => (x.date || '').startsWith(pm)) && !of('monthExp').some((x) => x.month === pm)) {
+    tips.push({ text: `上月（${pm}）支出还没填，月报利润算不全`, href: `#/settings/exp/${pm}`, warn: true });
+  }
   if (!of('supplier').length) tips.push({ text: '还没添加供应商', href: '#/settings/list/supplier' });
   if (!of('point').length) tips.push({ text: '还没添加代收点', href: '#/settings/list/point' });
   const catMissing = of('category').filter((c) => c.refPrice == null || c.unitWeight == null);
@@ -479,7 +485,7 @@ async function brlView() {
         </a>`).join('')}</div>`).join('') : '<div class="card empty">还没有记录</div>'}
     ${b.freights.length ? `<span class="label">巴币运费（发货时自动记）</span>
       <div class="card rows">${b.freights.slice(0, 30).map((x) => `
-        <a class="row" href="#/ship/view/${encodeURIComponent(x.sh.id)}"><span>${esc(nameOf(b.f, x.sh.channelId))} · ${esc(qtyText(b.f, x.sh.qty))}<br><small class="hint">${esc(x.date)}</small></span>
+        <a class="row" href="#/ship/view/${encodeURIComponent(x.sh.id)}"><span>${esc(F.shipName(x.sh, b.f))} · ${esc(qtyText(b.f, x.sh.qty))}<br><small class="hint">${esc(x.date)}</small></span>
           <span class="right">${fmtBRL(x.amount)} ›</span></a>`).join('')}</div>` : ''}`,
   };
 }
@@ -887,8 +893,31 @@ views.collect = async () => {
 // ---------- 代收点发货（发往巴西）----------
 views.sendout = async (parts) => {
   if (parts[1] === 'opening') return shipFormView({ opening: true });
-  return shipFormView({ pointId: decodeURIComponent(parts[1] || '') });
+  const pid = decodeURIComponent(parts[1] || '');
+  if (parts[2] === 'new') return shipFormView({ pointId: pid });
+  return sendoutView(pid);
 };
+
+// 代收点发货：只显示库存和“新建订单”，点了才填物流信息
+async function sendoutView(pid) {
+  const f = await F.loadFlow();
+  const p = f.byId[pid];
+  if (!p || p.type !== 'point') throw new Error('这个代收点不存在了');
+  const stock = F.pointStock(f)[pid] || {};
+  const n = F.sumQty(stock);
+  return {
+    title: '发往巴西',
+    sub: `代收点 ${p.name}`,
+    back: ['#/collect', '代收点'],
+    html: `
+    <div class="card">
+      <span class="label">现有库存</span>
+      <span class="acct-n">${n} 件</span>
+      ${sortedCats(f).filter((c) => stock[c.id]).map((c) => `<div class="kv"><span>${esc(c.name)}</span><span>${stock[c.id]} 件</span></div>`).join('')}
+    </div>
+    ${n ? `<a class="btn orange big" href="#/sendout/${encodeURIComponent(pid)}/new">＋ 新建订单</a>` : '<div class="card empty">现在没有库存可以发</div>'}`,
+  };
+}
 
 views.ship = async (parts) => {
   const id = decodeURIComponent(parts[2] || '');
@@ -914,12 +943,9 @@ async function shipFormView({ pointId, shipId, opening }) {
   const cats = sortedCats(f).filter((c) => (isOpening ? c.active !== false : stock[c.id] > 0) || cur?.qty?.[c.id]);
   const locked = cur?.status === 'done';
   const pts = f.points.filter((x) => x.active !== false || x.id === pid).sort(byCreated);
-  const back = cur ? [`#/ship/view/${encodeURIComponent(cur.id)}`, '这批货'] : isOpening ? ['#/settings/opening', '期初库存和余额'] : ['#/collect', '代收点'];
-  const stockCard = isOpening ? '' : `
-    <div class="card">
-      <span class="item-title">代收点 ${esc(p.name)} · 现有库存${cur ? '（不算这批）' : ''}</span>
-      ${sortedCats(f).filter((c) => stock[c.id]).map((c) => `<div class="kv"><span>${esc(c.name)}</span><span>${stock[c.id]} 件</span></div>`).join('') || '<span class="muted">没有库存</span>'}
-    </div>`;
+  const back = cur ? [`#/ship/view/${encodeURIComponent(cur.id)}`, '这批货'] : isOpening ? ['#/settings/opening', '期初库存和余额'] : [`#/sendout/${encodeURIComponent(pid)}`, '发往巴西'];
+  const stockCard = '';
+  const stockText = isOpening ? '' : sortedCats(f).filter((c) => stock[c.id]).map((c) => `${c.name} ${stock[c.id]}`).join(' · ');
   if (!isOpening && !cur && !cats.length) {
     return { title: '发往巴西', sub: `从代收点 ${p.name} 发出`, back, html: `${stockCard}<div class="card empty">这个代收点现在没有库存可以发</div>` };
   }
@@ -928,8 +954,8 @@ async function shipFormView({ pointId, shipId, opening }) {
   }
   const ch0 = cur ? f.byId[cur.channelId] : null;
   return {
-    title: cur ? '修改这批货' : isOpening ? '期初：巴西在途' : '发往巴西',
-    sub: isOpening ? '已经在路上的货' : `从代收点 ${p.name} 发出`,
+    title: cur ? '修改这批货' : isOpening ? '期初：巴西在途' : '新建订单',
+    sub: isOpening ? '已经在路上的货' : `从代收点 ${p.name} 发往巴西`,
     back,
     html: `
     ${stockCard}
@@ -938,7 +964,8 @@ async function shipFormView({ pointId, shipId, opening }) {
       <span class="label">发往巴西的渠道</span>
       ${chipGroup('channelId', chans.map((c) => [c.id, c.name]), cur?.channelId ?? '')}
       <small class="hint" id="billHint">${ch0 ? esc(billHint(cur.billing)) : ''}</small>
-      <span class="label">这次发走多少件（留空表示不发）</span>
+      <label class="field" id="carrierBox" ${cur?.billing === 'arrived' ? '' : 'hidden'}>带货人姓名<input name="carrier" autocomplete="off" value="${esc(cur?.carrier ?? '')}"></label>
+      <span class="label">这次发走多少件（留空表示不发）${stockText ? `<br>库存${cur ? '（不算这批）' : ''}：${esc(stockText)}` : ''}</span>
       ${qtyGrid(cats, cur?.qty, 'q_', locked)}
       ${locked ? '<small class="hint warn">这批已到货，件数不能再改。要改先在详情里“撤回到货核对”。</small>' : ''}
       ${isOpening ? `<span class="label">每件货款（人民币，算成本用，可以以后补）</span>${qtyGrid(cats, cur?.goodsUnitCost, 'g_')}` : ''}
@@ -970,6 +997,7 @@ async function shipFormView({ pointId, shipId, opening }) {
       $('[data-group="channelId"]').addEventListener('chipchange', (e) => {
         const ch = f.byId[e.detail];
         $('#billHint').textContent = billHint(billingOf(ch));
+        $('#carrierBox').hidden = billingOf(ch) !== 'arrived';
         if (!cur || !form.pricePerKg.value) {
           form.pricePerKg.value = ch?.pricePerKg ?? '';
           setChip('currency', ch?.currency || 'BRL');
@@ -1005,6 +1033,7 @@ async function shipFormView({ pointId, shipId, opening }) {
             billing: cur && cur.channelId === channelId ? cur.billing : billingOf(ch),
           };
           if (isOpening) data.goodsUnitCost = readPriceGrid(form, cats, 'g_');
+          data.carrier = data.billing === 'arrived' ? form.carrier.value.trim() : '';
           const saved = await db.saveItem(cur ? { ...cur, ...data } : { type: 'shipment', status: 'transit', opening: isOpening || undefined, ...data }, await who());
           toast(cur ? '已保存修改' : '已发出，进入巴西在途');
           location.hash = cur ? `#/ship/view/${encodeURIComponent(saved.id)}` : '#/transit';
@@ -1027,7 +1056,7 @@ views.transit = async () => {
     return `
     <div class="item">
       <a class="item-title" href="#/ship/view/${encodeURIComponent(s.id)}">
-        <span>${esc(nameOf(f, s.channelId))}${s.opening ? ' <span class="tag">期初</span>' : ''}</span><span class="tag">运输中</span></a>
+        <span>${esc(F.shipName(s, f))}${s.opening ? ' <span class="tag">期初</span>' : ''}</span><span class="tag">运输中</span></a>
       <div class="item-sub">${esc(qtyText(f, s.qty))} · 来自代收点 ${esc(nameOf(f, s.pointId))}</div>
       <div class="trow"><span class="tno">${s.tracking ? esc(s.tracking) : '还没填单号'} · ${s.kg != null ? `${s.kg} 公斤` : '公斤待填'}</span>
         <span class="tbtns">${s.tracking ? `<button type="button" class="btn" data-copyno="${esc(s.tracking)}">复制</button>`
@@ -1059,14 +1088,13 @@ views.arrival = async () => {
   const f = await F.loadFlow();
   const list = f.shipments.filter((s) => s.status === 'check').sort((a, b) => (a.reachedAt || '').localeCompare(b.reachedAt || ''));
   const bstock = F.brazilStock(f);
-  const bc = M.brazilCost(f);
   const recent = f.shipments.filter((s) => s.status === 'done').sort((a, b) => (b.arrivedAt || '').localeCompare(a.arrivedAt || '')).slice(0, 20);
   const card = (s) => {
     const cats = sortedCats(f).filter((c) => s.qty[c.id]);
     const sid = esc(s.id);
     return `
     <div class="item">
-      <a class="item-title" href="#/ship/view/${encodeURIComponent(s.id)}"><span>${esc(nameOf(f, s.channelId))}${s.tracking ? ` ${esc(s.tracking)}` : ''} · 来自代收点 ${esc(nameOf(f, s.pointId))}</span></a>
+      <a class="item-title" href="#/ship/view/${encodeURIComponent(s.id)}"><span>${esc(F.shipName(s, f))}${s.tracking ? ` ${esc(s.tracking)}` : ''} · 来自代收点 ${esc(nameOf(f, s.pointId))}</span></a>
       <div class="item-sub">发出：${esc(qtyText(f, s.qty))}</div>
       <button type="button" class="btn orange big block" data-all="${sid}">全部到达</button>
       <div class="btns">
@@ -1088,20 +1116,20 @@ views.arrival = async () => {
     render();
   };
   return {
-    title: '巴西到货核对',
+    title: '巴西到货',
     sub: '到了多少就入库多少，同时结算成本',
     back: ['#/home', '进货物流'],
     html: `
+    <div class="card">
+      <span class="label">巴西库存</span>
+      <span class="acct-n">${F.sumQty(bstock)} 件</span>
+      ${sortedCats(f).filter((c) => bstock[c.id]).map((c) => `<div class="kv"><span>${esc(c.name)}</span><span>${bstock[c.id]} 件</span></div>`).join('')}
+    </div>
+    <span class="label">到货核对</span>
     ${list.length ? list.map(card).join('') : '<div class="card empty">没有待核对的到货</div>'}
-    <span class="label">巴西库存 · 共 ${F.sumQty(bstock)} 件 · 平均到店成本</span>
-    <div class="card">${sortedCats(f).filter((c) => bstock[c.id]).map((c) => {
-      const x = bc.per[c.id];
-      const avg = x?.avg != null ? `${fmtBRL(x.avg)}/件${x.known < x.qty ? '（部分待定）' : ''}` : '成本待定';
-      return `<div class="kv"><span>${esc(c.name)} ${bstock[c.id]} 件</span><span>${avg}</span></div>`;
-    }).join('') || '<span class="muted">还没有</span>'}</div>
-    ${recent.length ? `<span class="label">最近到货（点进去看成本、补运费、撤回）</span>
+    ${recent.length ? `<span class="label">最近到货</span>
       <div class="card rows">${recent.map((s) => `
-        <a class="row" href="#/ship/view/${encodeURIComponent(s.id)}"><span>${esc(nameOf(f, s.channelId))} · ${esc(qtyText(f, s.received))}${F.sumQty(s.lost) ? ` · 丢 ${F.sumQty(s.lost)} 件` : ''}<br><small class="hint">${esc(s.arrivedDate || '')} 到货 · 来自代收点 ${esc(nameOf(f, s.pointId))}</small></span><span class="right">›</span></a>`).join('')}</div>` : ''}`,
+        <a class="row" href="#/ship/view/${encodeURIComponent(s.id)}"><span>${esc(F.shipName(s, f))}</span><span class="right">${esc(s.arrivedDate || '')} ›</span></a>`).join('')}</div>` : ''}`,
     bind() {
       $$('[data-all]').forEach((b) => b.addEventListener('click', () => arrive(f.byId[b.dataset.all], {})));
       $$('[data-alllost]').forEach((b) => b.addEventListener('click', () => {
@@ -1147,12 +1175,13 @@ async function shipView(id) {
   };
   const back = { transit: ['#/transit', '巴西在途'], check: ['#/arrival', '巴西到货'], done: ['#/arrival', '巴西到货'] }[s.status];
   return {
-    title: `${nameOf(f, s.channelId)} 这批货`,
+    title: `${F.shipName(s, f)} 这批货`,
     sub: `${F.SHIP_STATUS[s.status]}${s.opening ? ' · 期初录入' : ''}`,
     back,
     html: `
     <div class="card">
       ${kv('渠道', `${esc(nameOf(f, s.channelId))}`)}
+      ${s.carrier ? kv('带货人', esc(s.carrier)) : ''}
       ${kv('运费算法', BILLING[s.billing] || '')}
       ${kv('来自代收点', esc(nameOf(f, s.pointId)))}
       ${kv('发出日期', esc(s.date))}
@@ -1260,6 +1289,7 @@ function describeLog(l, f) {
   if (b.supplierId !== a.supplierId) ch.push(`供应商 ${nameOf(f, b.supplierId)} → ${nameOf(f, a.supplierId)}`);
   if (b.pointId !== a.pointId) ch.push(`代收点 ${nameOf(f, b.pointId)} → ${nameOf(f, a.pointId)}`);
   if (b.date !== a.date) ch.push(`日期 ${b.date || '空'} → ${a.date || '空'}`);
+  if ((b.carrier || '') !== (a.carrier || '')) ch.push(`带货人 ${b.carrier || '空'} → ${a.carrier || '空'}`);
   if (b.channelId !== a.channelId) ch.push(`渠道 ${nameOf(f, b.channelId)} → ${nameOf(f, a.channelId)}`);
   if ((b.kg ?? null) !== (a.kg ?? null)) ch.push(`公斤 ${b.kg ?? '空'} → ${a.kg ?? '空'}`);
   if ((b.pricePerKg ?? null) !== (a.pricePerKg ?? null) || (b.currency && b.currency !== a.currency)) {
@@ -1469,8 +1499,8 @@ views.pending = async () => {
   };
 };
 
-// ---------- 供应商账 ----------
-const owesText = (bal, name) => (Math.abs(bal) < 0.005 ? '两清' : bal > 0 ? `我欠 ${name} ${fmtCNY(bal)}` : `${name} 欠我 ${fmtCNY(-bal)}（预付/多付）`);
+// ---------- 供应商账（只有我欠供应商）----------
+const owesText = (bal) => (bal > 0.005 ? `我欠 ${fmtCNY(bal)}` : bal < -0.005 ? `已还清（多付 ${fmtCNY(-bal)}）` : '已还清');
 
 views.ledger = async (parts) => {
   if (parts[1] === 's') return ledgerView(decodeURIComponent(parts[2] || ''));
@@ -1479,20 +1509,19 @@ views.ledger = async (parts) => {
   const sups = f.suppliers.slice().sort(byCreated);
   const rows = sups.map((x) => ({ x, l: M.supplierLedger(f, x.id) })).filter(({ x, l }) => x.active !== false || l.lines.length);
   const owe = rows.reduce((s, r) => s + Math.max(0, r.l.balance), 0);
-  const pre = rows.reduce((s, r) => s + Math.max(0, -r.l.balance), 0);
   const pend = rows.reduce((s, r) => s + r.l.pending, 0);
   return {
     title: '供应商账',
-    sub: '货款、付款、扣款退款，谁欠谁',
+    sub: '欠供应商的货款',
     back: ['#/settings', '设置'],
     html: `
     <div class="card">
-      <div class="kv"><span>我欠供应商合计</span><span>${fmtCNY(owe)}</span></div>
-      <div class="kv"><span>供应商欠我（预付）合计</span><span>${fmtCNY(pre)}</span></div>
-      ${pend ? `<div class="kv"><span>货款待定</span><span style="color:var(--orange)">${pend} 单</span></div>` : ''}
+      <span class="label">一共还欠</span>
+      <span class="acct-n">${fmtCNY(owe)}</span>
+      ${pend ? `<small class="hint warn">另有 ${pend} 单货款待定，没算进去</small>` : ''}
     </div>
     ${rows.length ? `<div class="card rows">${rows.map(({ x, l }) => `
-      <a class="row" href="#/ledger/s/${encodeURIComponent(x.id)}"><span>${esc(x.name)}<br><small class="hint">${esc(owesText(l.balance, x.name))}${l.pending ? ` · ${l.pending} 单待定` : ''}</small></span><span class="right">›</span></a>`).join('')}</div>`
+      <a class="row" href="#/ledger/s/${encodeURIComponent(x.id)}"><span>${esc(x.name)}${l.pending ? ` <small class="hint warn">${l.pending} 单待定</small>` : ''}</span><span class="right">${esc(owesText(l.balance))} ›</span></a>`).join('')}</div>`
       : '<div class="card empty">还没有供应商，先在 设置 → 供应商 添加</div>'}`,
   };
 };
@@ -1502,28 +1531,22 @@ async function ledgerView(sid) {
   const sup = f.byId[sid];
   if (!sup || sup.type !== 'supplier') throw new Error('这个供应商不存在了');
   const l = M.supplierLedger(f, sid);
-  const enc = encodeURIComponent(sid);
   return {
     title: `${sup.name} 的账`,
-    sub: `${sup.payMode === 'postpay' ? '先货后款' : '先款后货'}${sup.cycle ? ` · ${sup.cycle}` : ''}`,
     back: ['#/ledger', '供应商账'],
     html: `
     <div class="card">
       <span class="label">现在</span>
-      <span class="acct-n">${esc(owesText(l.balance, sup.name))}</span>
+      <span class="acct-n">${esc(owesText(l.balance))}</span>
       ${l.pending ? `<small class="hint warn">还有 ${l.pending} 单货款待定，没算进去。点下面那单去补金额。</small>` : ''}
     </div>
-    <a class="btn orange big" href="#/ledger/tx/new/${enc}/pay">＋ 付款</a>
-    <div class="btns">
-      <a class="btn" href="#/ledger/tx/new/${enc}/deduct">＋ 扣款 / 优惠</a>
-      <a class="btn" href="#/ledger/tx/new/${enc}/refund">＋ 退款到账户</a>
-    </div>
-    <span class="label">明细（＋ 我欠得多 / − 我欠得少）</span>
+    <a class="btn orange big" href="#/ledger/tx/new/${encodeURIComponent(sid)}/pay">＋ 还款</a>
+    <small class="hint">还款后自动从人民币账户扣除。</small>
+    <span class="label">明细</span>
     ${l.lines.length ? `<div class="card rows">${l.lines.map((x) => `
       <a class="row" href="${x.href}"><span${x.pending ? ' style="color:var(--orange)"' : ''}>${esc(x.text)}<br><small class="hint">${esc(x.date || '')}</small></span>
         <span class="right">${x.delta ? `${x.delta > 0 ? '+' : '−'}${fmtCNY(Math.abs(x.delta))}` : ''} ›</span></a>`).join('')}</div>`
-      : '<div class="card empty">还没有记录</div>'}
-    <small class="hint">付款和“退款到账户”会同时记进人民币账户；扣款 / 优惠只改欠款，不动账户。</small>`,
+      : '<div class="card empty">还没有记录</div>'}`,
   };
 }
 
@@ -1549,11 +1572,10 @@ async function txEditView(idRaw, sidRaw, kindRaw) {
     <form id="f" class="card form">
       ${fieldHTML(fields[0], cur?.date ?? today())}
       ${fieldHTML(fields[1], cur?.amount)}
-      ${kind !== 'deduct' ? `<span class="label">${kind === 'pay' ? '付款方式' : '退回方式'}</span>${chipGroup('method', Object.entries(M.PAY_METHOD), cur?.method ?? sup.payMethod ?? 'wechat')}` : ''}
+      ${kind !== 'deduct' ? `<span class="label">${kind === 'pay' ? '用什么还' : '退回方式'}</span>${chipGroup('method', Object.entries(M.PAY_METHOD), cur?.method ?? sup.payMethod ?? 'wechat')}` : ''}
       ${fieldHTML(fields[2], cur?.note)}
-      <small class="hint">${kind === 'pay' ? '人民币账户减少，我欠供应商的减少（先款后货的话，供应商欠我的增加）。'
-        : kind === 'refund' ? '供应商把钱退回来：人民币账户增加，供应商欠我的减少。'
-          : '例如供应商给的优惠、货有问题扣的钱：我欠的减少，账户不变。'}</small>
+      <small class="hint">${kind === 'pay' ? `现在欠 ${esc(sup.name)} ${fmtCNY(Math.max(0, M.supplierLedger(f, sid).balance))}。还款后自动从人民币账户扣除。`
+        : kind === 'refund' ? '供应商把钱退回来：人民币账户增加。' : '我欠的减少，账户不变。'}</small>
       <button class="btn orange big" type="submit">保存</button>
     </form>
     ${cur ? `<button type="button" class="btn block danger" id="del">删除这条记录</button>
@@ -1580,15 +1602,157 @@ async function txEditView(idRaw, sidRaw, kindRaw) {
   };
 }
 
-views.china = async () => {
-  const d = new Date();
-  return { title: '中国货', sub: `销售与库存 · ${d.getMonth() + 1}月`, nav: true, html: later('E', '各大类销售、巴西库存') };
+const prevMonth = (m) => { const [y, mo] = m.split('-').map(Number); const d = new Date(y, mo - 2, 1); return monthKey(d); };
+const monthCN = (m) => `${Number(m.slice(5, 7))}月`;
+
+// ---------- 中国货：各大类上架（=到货）件数 × 批发价，巴西库存 ----------
+views.china = async (parts) => {
+  const f = await F.loadFlow();
+  const per = parts[1] || 'this';
+  const cm = monthKey();
+  const pm = prevMonth(cm);
+  const inPeriod = per === 'all' ? () => true : (d) => M.monthOf(d) === (per === 'last' ? pm : cm);
+  const sales = M.chinaSales(f, inPeriod);
+  const bstock = F.brazilStock(f);
+  const bc = M.brazilCost(f);
+  const cats = sortedCats(f);
+  const subM = per === 'all' ? '全部' : monthCN(per === 'last' ? pm : cm);
+  const tab = (k, l) => `<a class="chip ${per === k ? 'on' : ''}" href="#/china/${k}" style="display:flex;align-items:center">${l}</a>`;
+  return {
+    title: '中国货',
+    sub: `销售与库存 · ${subM}`,
+    nav: true,
+    html: `
+    <div class="chips">${tab('this', '本月')}${tab('last', '上月')}${tab('all', '全部')}</div>
+    <div class="card">
+      <span class="label">各大类销售（上架件数 × 批发价）</span>
+      ${cats.filter((c) => sales.per[c.id]).map((c) => `<div class="kv"><span>${esc(c.name)} · ${sales.per[c.id]} 件</span><span>${c.salePrice > 0 ? fmtBRL(sales.per[c.id] * c.salePrice) : '批发价未填'}</span></div>`).join('') || '<span class="muted">这段时间没有上架</span>'}
+      ${F.sumQty(sales.per) ? `<div class="kv" style="border-top:1px solid rgba(255,255,255,.25);padding-top:8px"><span>合计</span><span>${fmtBRL(sales.total)}</span></div>` : ''}
+      ${sales.missing ? '<a class="hint warn" href="#/settings/list/category">有大类没填批发价，去 设置 → 参考价和单件重量 填 ›</a>' : ''}
+    </div>
+    <span class="label">巴西库存 · 共 ${F.sumQty(bstock)} 件</span>
+    <div class="grid2">${cats.filter((c) => bstock[c.id]).map((c) => `
+      <div class="stat"><span class="t">${esc(c.name)}</span><span><span class="n">${bstock[c.id]}</span><span class="s">件${bc.per[c.id]?.avg != null ? ` · 均价 ${fmtBRL(bc.per[c.id].avg)}` : ''}</span></span></div>`).join('') || '<div class="card empty" style="grid-column:span 2">还没有</div>'}</div>`,
+  };
 };
 
-views.brazil = async () => {
-  const d = new Date();
-  return { title: '巴西店铺', sub: `营业额与利润 · ${d.getMonth() + 1}月`, nav: true, html: later('E', '营业额、本月利润（月报）') };
+// ---------- 巴西店铺：营业额与利润 ----------
+views.brazil = async (parts) => {
+  const f = await F.loadFlow();
+  const m = /^\d{4}-\d{2}$/.test(parts[1] || '') ? parts[1] : monthKey();
+  const r = M.monthReport(f, m);
+  const isCur = m === monthKey();
+  const kv = (k, v, style = '') => `<div class="kv" style="${style}"><span>${k}</span><span>${v}</span></div>`;
+  const months = [...new Set(f.items.filter((x) => x.type === 'revenue').map((x) => M.monthOf(x.date)))].filter((x) => x !== m).sort().reverse().slice(0, 12);
+  return {
+    title: '巴西店铺',
+    sub: `营业额与利润 · ${isCur ? monthCN(m) : m}`,
+    nav: true,
+    back: isCur ? null : ['#/brazil', '本月'],
+    html: `
+    <div class="card cream">
+      <span class="label">巴西本地货营业额</span>
+      <span class="acct-n" style="font-size:36px">${fmtBRL(r.localRevenue)}</span>
+      ${kv('店铺总营业额', fmtBRL(r.revenue))}
+      ${kv('减：中国货估算', fmtBRL(r.chinaEstimate))}
+    </div>
+    ${isCur ? '<a class="btn orange big" href="#/revenue/new">录入今天营业额</a>' : ''}
+    <div class="card">
+      <span class="item-title">${isCur ? '本月' : `${m} `}利润（估算）</span>
+      ${kv('总营业额', fmtBRL(r.revenue))}
+      ${kv('店铺开支（不含中国货）', r.storeExp == null ? `<a href="#/settings/exp/${m}" style="color:var(--orange)">还没填 ›</a>` : `− ${fmtBRL(r.storeExp)}`)}
+      ${kv('中国货上架成本', `− ${fmtBRL(r.shelving)}`)}
+      ${kv('丢货损失', `− ${fmtBRL(r.loss)}`)}
+      ${kv('利润', fmtBRL(r.profit), 'border-top:1px solid rgba(255,255,255,.25);padding-top:8px;font-size:18px')}
+      ${r.why.length ? `<small class="hint warn">有成本待定（${esc(r.why.join('；'))}），补上后自动重算</small>` : ''}
+    </div>
+    <span class="label">最近录入的总营业额</span>
+    ${r.revRows.length ? `<div class="card rows">${r.revRows.slice(0, 31).map((x) => `<a class="row" href="#/revenue/${encodeURIComponent(x.date)}"><span class="muted">${fmtMD(`${x.date}T12:00:00`)}</span><span><b>${fmtBRL(x.brl)}</b> ›</span></a>`).join('')}</div>`
+      : '<div class="card empty">还没有录入</div>'}
+    ${months.length ? `<span class="label">以前的月份</span><div class="chips">${months.map((x) => `<a class="chip" href="#/brazil/${x}" style="display:flex;align-items:center">${x}</a>`).join('')}</div>` : ''}`,
+  };
 };
+
+// 录入某天的总营业额（一天一条，再录就是修改）
+views.revenue = async (parts) => {
+  const date = parts[1] && parts[1] !== 'new' ? decodeURIComponent(parts[1]) : today();
+  const cur = await db.getItem(`rev-${date}`);
+  const fields = [
+    { k: 'date', label: '日期', type: 'date', req: true },
+    { k: 'brl', label: '店铺总营业额', type: 'num', unit: 'R$', req: true, hint: '包括中国货和巴西本地货' },
+    { k: 'note', label: '备注' },
+  ];
+  return {
+    title: cur ? '修改营业额' : '录入营业额',
+    back: ['#/brazil', '巴西店铺'],
+    html: `
+    <form id="f" class="card form">
+      ${fieldHTML(fields[0], date)}
+      ${fieldHTML(fields[1], cur?.brl)}
+      ${fieldHTML(fields[2], cur?.note)}
+      <button class="btn orange big" type="submit">保存</button>
+    </form>
+    ${cur ? `<button type="button" class="btn block danger" id="del">删除这天的营业额</button>
+      <small class="hint">创建：${esc(WHO[cur.createdBy] || '')} ${fmtTime(cur.createdAt)}；最后修改：${esc(WHO[cur.updatedBy] || '')} ${fmtTime(cur.updatedAt)}</small>` : ''}`,
+    bind() {
+      $('#f_date').addEventListener('change', (e) => { if (e.target.value && e.target.value !== date) location.hash = `#/revenue/${e.target.value}`; });
+      $('#f').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const d = readForm(e.target, fields);
+          if (!(d.brl >= 0)) throw new Error('请填营业额');
+          const id = `rev-${d.date}`;
+          const old = await db.getItem(id);
+          await db.saveItem({ ...(old || {}), id, type: 'revenue', ...d }, await who());
+          toast('已保存');
+          location.hash = M.monthOf(d.date) === monthKey() ? '#/brazil' : `#/brazil/${M.monthOf(d.date)}`;
+        } catch (err) { alert(err.message); }
+      });
+      $('#del')?.addEventListener('click', async () => {
+        if (!confirm(`删除 ${date} 的营业额？`)) return;
+        await db.deleteItem(cur.id, await who());
+        location.hash = '#/brazil';
+      });
+    },
+  };
+};
+
+// 每月支出：总支出，其中中国货相关（汇款、还款、运费），自动带出可改
+async function expEditView(mRaw) {
+  const m = /^\d{4}-\d{2}$/.test(mRaw || '') ? mRaw : monthKey();
+  const f = await F.loadFlow();
+  const cur = f.byId[`exp-${m}`];
+  const auto = M.autoChinaExp(f, m);
+  const fields = [
+    { k: 'total', label: '这个月店铺总支出', type: 'num', unit: 'R$', req: true, hint: '所有开销加起来（房租、工资、进货、汇款等）' },
+    { k: 'china', label: '其中和中国货有关的', type: 'num', unit: 'R$', req: true, hint: `自动算的：换汇 ${fmtBRL(auto.spend)} + 巴币运费 ${fmtBRL(auto.freight)} = ${fmtBRL(auto.total)}，可以改` },
+    { k: 'note', label: '备注' },
+  ];
+  return {
+    title: `${m} 支出`,
+    back: ['#/settings/rates', '汇率和支出'],
+    html: `
+    <form id="f" class="card form">
+      ${fieldHTML(fields[0], cur?.total)}
+      ${fieldHTML(fields[1], cur?.china ?? auto.total)}
+      ${fieldHTML(fields[2], cur?.note)}
+      <small class="hint">月报里：店铺开支 = 总支出 − 中国货相关（中国货的成本另外按上架成本算，不重复扣）。</small>
+      <button class="btn orange big" type="submit">保存</button>
+    </form>`,
+    bind() {
+      $('#f').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const d = readForm(e.target, fields);
+          if (d.china > d.total) throw new Error('中国货相关的不能比总支出多');
+          await db.saveItem({ ...(cur || {}), id: `exp-${m}`, type: 'monthExp', month: m, ...d }, await who());
+          toast('已保存');
+          location.hash = '#/settings/rates';
+        } catch (err) { alert(err.message); }
+      });
+    },
+  };
+}
 
 views.settings = async (parts) => {
   const sub = parts[1];
@@ -1596,6 +1760,7 @@ views.settings = async (parts) => {
   if (sub === 'edit') return editView(parts[2], parts[3]);
   if (sub === 'rates') return ratesView();
   if (sub === 'rate') return rateEditView(parts[2]);
+  if (sub === 'exp') return expEditView(parts[2]);
   if (sub === 'opening') return openingView();
   if (sub === 'openstock') return openStockView(parts[2], parts[3]);
   if (sub === 'reminders') return remindersView();
@@ -1756,6 +1921,7 @@ async function editView(type, idRaw) {
 
 async function ratesView() {
   const rows = (await db.listType('rate')).sort((a, b) => b.month.localeCompare(a.month));
+  const exps = await db.listType('monthExp');
   const curM = monthKey();
   const has = rows.some((r) => r.month === curM);
   return {
@@ -1768,8 +1934,11 @@ async function ratesView() {
     ${rows.length ? `<div class="card rows">${rows.map((r) => `
       <a class="row" href="#/settings/rate/${r.month}"><span>${r.month}</span><span class="right">1 巴币 = ${num2(r.rate, 4)} 元 ›</span></a>`).join('')}</div>`
       : '<div class="card empty">还没有汇率</div>'}
-    <span class="label">本月支出</span>
-    ${later('E', '月报要用的总营业额、总支出')}`,
+    <span class="label">每月支出（月报用）</span>
+    <div class="card rows">${[curM, prevMonth(curM)].concat(exps.map((x) => x.month)).filter((x, i, a) => a.indexOf(x) === i).sort().reverse().slice(0, 12).map((m) => {
+      const x = exps.find((e) => e.month === m);
+      return `<a class="row" href="#/settings/exp/${m}"><span>${m}</span><span class="right">${x ? `总 ${fmtBRL(x.total)} · 中国货 ${fmtBRL(x.china)}` : '还没填'} ›</span></a>`;
+    }).join('')}</div>`,
   };
 }
 
@@ -1831,7 +2000,7 @@ async function openingView() {
       <div class="row"><a href="#/settings/openstock/${s.stage}/${encodeURIComponent(s.id)}">${s.stage === 'point' ? `代收点 ${esc(nameOf(f, s.pointId))}` : '巴西库存'} · ${esc(qtyText(f, s.qty))} ›<br><small class="hint">${esc(s.date || '')}${s.note ? ` · ${esc(s.note)}` : ''} · ${s.unitCost && Object.keys(s.qty).every((c) => s.unitCost[c] != null) ? '成本已填' : '成本待填'}</small></a>
         <button type="button" class="btn danger" data-delopen="${esc(s.id)}">删除</button></div>`),
     ...f.shipments.filter((s) => s.opening).sort(byCreated).map((s) => `
-      <a class="row" href="#/ship/view/${encodeURIComponent(s.id)}"><span>巴西在途 · ${esc(nameOf(f, s.channelId))} · ${esc(qtyText(f, s.qty))}<br><small class="hint">${esc(s.date || '')} · ${F.SHIP_STATUS[s.status]}</small></span><span class="right">›</span></a>`),
+      <a class="row" href="#/ship/view/${encodeURIComponent(s.id)}"><span>巴西在途 · ${esc(F.shipName(s, f))} · ${esc(qtyText(f, s.qty))}<br><small class="hint">${esc(s.date || '')} · ${F.SHIP_STATUS[s.status]}</small></span><span class="right">›</span></a>`),
   ];
   const fields = [
     { k: 'date', label: '期初日期', type: 'date', req: true, hint: '从这一天开始用本 App 记账' },

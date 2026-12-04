@@ -5,7 +5,7 @@
 import * as F from './flow.js';
 
 export const PAY_METHOD = { wechat: '微信', alipay: '支付宝' };
-export const TX_KIND = { pay: '付款', deduct: '扣款 / 优惠', refund: '退款到人民币账户' };
+export const TX_KIND = { pay: '还款', deduct: '扣款 / 优惠', refund: '退款到人民币账户' };
 
 const r2 = (n) => Math.round(n * 100) / 100;
 export const monthOf = (d) => (d || '').slice(0, 7);
@@ -174,12 +174,12 @@ export function cnyMoves(f, excludeId = null) {
       mv.push({ date: x.date, amount: -x.paid, text: `货款 · ${name(x.supplierId)}（${PAY_METHOD[x.payMethod] || ''}）`, href: `#/order/view/${enc(x.id)}` });
     } else if (x.type === 'supplierTx' && x.kind !== 'deduct') {
       const sign = x.kind === 'pay' ? -1 : 1;
-      mv.push({ date: x.date, amount: sign * (x.amount || 0), text: `${x.kind === 'pay' ? '付货款' : '供应商退款'} · ${name(x.supplierId)}${x.method ? `（${PAY_METHOD[x.method]}）` : ''}`, href: `#/ledger/tx/${enc(x.id)}` });
+      mv.push({ date: x.date, amount: sign * (x.amount || 0), text: `${x.kind === 'pay' ? '还供应商货款' : '供应商退款'} · ${name(x.supplierId)}${x.method ? `（${PAY_METHOD[x.method]}）` : ''}`, href: `#/ledger/tx/${enc(x.id)}` });
     } else if (x.type === 'shortage' && x.status === 'refunded' && x.resolution?.method === 'account') {
       mv.push({ date: (x.resolvedAt || '').slice(0, 10), amount: x.resolution.amount || 0, text: `少货退款 · ${name(x.supplierId)}`, href: `#/ledger/s/${enc(x.supplierId)}` });
     } else if (x.type === 'shipment') {
       const fr = paidFreight(x, f);
-      if (fr && fr.currency === 'CNY') mv.push({ date: x.date, amount: -fr.amount, text: `人民币运费 · ${name(x.channelId)}`, href: `#/ship/view/${enc(x.id)}` });
+      if (fr && fr.currency === 'CNY') mv.push({ date: x.date, amount: -fr.amount, text: `人民币运费 · ${F.shipName(x, f)}`, href: `#/ship/view/${enc(x.id)}` });
     }
   }
   return mv.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
@@ -246,4 +246,60 @@ export function brlFreights(f) {
     .filter((x) => x.fr && x.fr.currency === 'BRL')
     .map(({ sh, fr }) => ({ date: sh.date, amount: fr.amount, sh }))
     .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+}
+
+// ---------- 中国货销售估算、月报 ----------
+// revenue：每天的店铺总营业额 {id: rev-YYYY-MM-DD, date, brl, note}
+// monthExp：每月支出 {id: exp-YYYY-MM, month, total 总支出, china 其中中国货相关（汇款、还款、运费）}
+// inPeriod(date)：判断日期在不在所选时间段
+export function chinaSales(f, inPeriod) {
+  const per = {};
+  for (const sh of f.shipments) {
+    if (sh.status !== 'done' || !inPeriod(sh.arrivedDate || '')) continue;
+    F.addQty(per, sh.received);
+  }
+  let total = 0;
+  let missing = 0;
+  for (const [c, n] of Object.entries(per)) {
+    const p = f.byId[c]?.salePrice;
+    if (p > 0) total += n * p; else missing += n;
+  }
+  return { per, total: r2(total), missing };
+}
+
+// 中国货相关支出的自动值：当月换汇（巴币开销）+ 巴币运费
+export function autoChinaExp(f, month) {
+  const spend = f.items.filter((x) => x.type === 'brlSpend' && monthOf(x.date) === month).reduce((s, x) => s + (x.brl || 0), 0);
+  const freight = brlFreights(f).filter((x) => monthOf(x.date) === month).reduce((s, x) => s + x.amount, 0);
+  return { spend: r2(spend), freight: r2(freight), total: r2(spend + freight) };
+}
+
+export function monthReport(f, month) {
+  const inM = (d) => monthOf(d) === month;
+  const revRows = f.items.filter((x) => x.type === 'revenue' && inM(x.date)).sort((a, b) => b.date.localeCompare(a.date));
+  const revenue = r2(revRows.reduce((s, x) => s + (x.brl || 0), 0));
+  const exp = f.byId[`exp-${month}`] || null;
+  const storeExp = exp ? r2((exp.total || 0) - (exp.china || 0)) : null;
+  const ctx = { rates: rateMap(f), alloc: F.pointLots(f).alloc };
+  let shelving = 0;
+  let loss = 0;
+  const why = new Set();
+  for (const sh of f.shipments) {
+    if (sh.status !== 'done' || !inM(sh.arrivedDate)) continue;
+    const c = shipmentCost(sh, f, ctx);
+    if (c.pending) c.why.forEach((w) => why.add(w));
+    for (const p of Object.values(c.per)) {
+      if (p.unit != null) shelving += p.n * p.unit;
+      const lu = sh.billing === 'arrived' ? p.goodsUnit : p.unit;
+      if (lu != null) loss += p.lost * lu;
+    }
+  }
+  const sales = chinaSales(f, inM);
+  const profit = r2(revenue - (storeExp || 0) - shelving - loss);
+  return {
+    month, revRows, revenue, exp, storeExp,
+    shelving: r2(shelving), loss: r2(loss), why: [...why],
+    chinaEstimate: sales.total, localRevenue: r2(revenue - sales.total),
+    profit,
+  };
 }
