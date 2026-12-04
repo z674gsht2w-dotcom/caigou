@@ -19,6 +19,7 @@ export async function loadFlow() {
     points: by('point'),
     categories: by('category'),
     channels: by('channel'),
+    sales: by('sale'),
     byId: Object.fromEntries(items.map((x) => [x.id, x])),
   };
 }
@@ -86,11 +87,15 @@ export function pointStock(f, excludeShipmentId = null) {
   return st;
 }
 
-// 巴西库存（到货即入库，不再单独记拆包）{大类id: 件数}
-export function brazilStock(f) {
+// sale：中国店铺销售订单 {date, kind: wholesale 批发 | retail 零售, lines: [{cat, qty, price}], total, payMethod: cash 现金 | other 其他, note}
+export const saleQty = (sale) => { const q = {}; for (const l of sale.lines || []) addQty(q, { [l.cat]: l.qty || 0 }); return q; };
+
+// 巴西库存 = 中国店铺库存（到货即入库，卖出就减）{大类id: 件数}；库存不够也照记，可能出现负数
+export function brazilStock(f, excludeSaleId = null) {
   const st = {};
   for (const sh of f.shipments) if (sh.status === 'done') addQty(st, sh.received);
   for (const s of f.openStocks) if (s.stage === 'brazil') addQty(st, s.qty);
+  for (const x of f.sales || []) if (x.id !== excludeSaleId) addQty(st, saleQty(x), -1);
   return st;
 }
 

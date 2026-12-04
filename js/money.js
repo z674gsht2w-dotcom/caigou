@@ -27,9 +27,10 @@ export function orderUnitCost(o, f, depth = 0) {
   const cats = Object.keys(o.qty || {});
   if (o.unitCost && cats.every((c) => o.unitCost[c] != null)) return o.unitCost;
   if (o.amount == null) return null;
+  // 按设置里的成本价（估算）比例拆；没填全时用旧版的参考进货价；都没有就按件数平分
+  const cp = (c) => f.byId[c]?.costPrice;
   const rp = (c) => f.byId[c]?.refPrice;
-  const useRef = cats.every((c) => rp(c) > 0);
-  const w = (c) => (useRef ? rp(c) : 1);
+  const w = cats.every((c) => cp(c) > 0) ? cp : cats.every((c) => rp(c) > 0) ? rp : () => 1;
   const tot = cats.reduce((s, c) => s + o.qty[c] * w(c), 0);
   if (!tot) return null;
   return Object.fromEntries(cats.map((c) => [c, (o.amount * w(c)) / tot]));
@@ -248,30 +249,74 @@ export function brlFreights(f) {
     .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
 }
 
-// ---------- 中国货销售估算、月报 ----------
-// revenue：每天的店铺总营业额 {id: rev-YYYY-MM-DD, date, brl, note}
-// monthExp：每月支出 {id: exp-YYYY-MM, month, total 总支出, china 其中中国货相关（汇款、还款、运费）}
-// inPeriod(date)：判断日期在不在所选时间段
-export function chinaSales(f, inPeriod) {
-  const per = {};
+// ---------- 中国店铺：卖出时才算成本（加权平均） ----------
+// 每个大类到巴西的每一批：{date 到货日期, n 件数, unit 每件巴币成本(null=还算不出)}
+function arrivalLots(f, ctx) {
+  const lots = {};
   for (const sh of f.shipments) {
-    if (sh.status !== 'done' || !inPeriod(sh.arrivedDate || '')) continue;
-    F.addQty(per, sh.received);
+    if (sh.status !== 'done') continue;
+    const c = shipmentCost(sh, f, ctx);
+    for (const [cat, p] of Object.entries(c.per)) if (p.n) (lots[cat] ||= []).push({ date: sh.arrivedDate || '', n: p.n, unit: p.unit });
   }
-  let total = 0;
-  let missing = 0;
-  for (const [c, n] of Object.entries(per)) {
-    const p = f.byId[c]?.salePrice;
-    if (p > 0) total += n * p; else missing += n;
+  for (const s of f.openStocks) {
+    if (s.stage !== 'brazil') continue;
+    for (const [cat, n] of Object.entries(s.qty || {})) (lots[cat] ||= []).push({ date: s.date || '', n, unit: s.unitCost?.[cat] ?? null });
   }
-  return { per, total: r2(total), missing };
+  return lots;
 }
 
-// 中国货相关支出的自动值：当月换汇（巴币开销）+ 巴币运费
-export function autoChinaExp(f, month) {
-  const spend = f.items.filter((x) => x.type === 'brlSpend' && monthOf(x.date) === month).reduce((s, x) => s + (x.brl || 0), 0);
-  const freight = brlFreights(f).filter((x) => monthOf(x.date) === month).reduce((s, x) => s + x.amount, 0);
-  return { spend: r2(spend), freight: r2(freight), total: r2(spend + freight) };
+// 某天卖出某大类时每件的成本：到那天为止所有到货（已知成本部分）的加权平均；
+// 一件都算不出时用设置里的成本价（估算），est = true；都没有返回 unit = null
+export function unitCostAt(f, cat, date, lots) {
+  let n = 0;
+  let cost = 0;
+  for (const l of lots[cat] || []) {
+    if (date && l.date && l.date > date) continue;
+    if (l.unit != null) { n += l.n; cost += l.n * l.unit; }
+  }
+  if (n) return { unit: cost / n, est: false };
+  const e = f.byId[cat]?.costPrice;
+  return e != null ? { unit: e, est: true } : { unit: null, est: true };
+}
+
+export function costContext(f) {
+  const ctx = { rates: rateMap(f), alloc: F.pointLots(f).alloc };
+  return { ...ctx, lots: arrivalLots(f, ctx) };
+}
+
+// 一张销售订单的卖出成本 {cost, est 用了估算, missing 有大类没有任何成本, per: {cat: {qty, unit, est}}}
+export function saleCost(f, sale, cc = costContext(f)) {
+  let cost = 0;
+  let est = false;
+  let missing = false;
+  const per = {};
+  for (const l of sale.lines || []) {
+    const u = unitCostAt(f, l.cat, sale.date, cc.lots);
+    per[l.cat] = { qty: (per[l.cat]?.qty || 0) + (l.qty || 0), unit: u.unit, est: u.est };
+    if (u.unit == null) missing = true; else cost += (l.qty || 0) * u.unit;
+    if (u.est) est = true;
+  }
+  return { cost: r2(cost), est, missing, per };
+}
+
+// 一段时间的中国货销售 {retail 零售额, wholesale 批发额, total, cash 现金收款, count, cost 卖出成本, est, missing}
+export function chinaSales(f, inPeriod, cc = null) {
+  const out = { retail: 0, wholesale: 0, total: 0, cash: 0, count: 0, cost: 0, est: false, missing: false };
+  const list = (f.sales || []).filter((x) => inPeriod(x.date || ''));
+  if (list.length) cc ||= costContext(f);
+  for (const x of list) {
+    const t = x.total || 0;
+    out[x.kind === 'retail' ? 'retail' : 'wholesale'] += t;
+    if (x.payMethod === 'cash') out.cash += t;
+    out.count += 1;
+    const c = saleCost(f, x, cc);
+    out.cost += c.cost;
+    if (c.est) out.est = true;
+    if (c.missing) out.missing = true;
+  }
+  for (const k of ['retail', 'wholesale', 'cash', 'cost']) out[k] = r2(out[k]);
+  out.total = r2(out.retail + out.wholesale);
+  return out;
 }
 
 // ---------- 巴西店铺账（沿用旧记账器）----------
@@ -297,33 +342,35 @@ export function shopTotals(rows) {
   return t;
 }
 
+// 月利润 = 本地货营业额 + 中国货销售额 − 店铺打货 − 店铺开销 − 中国货卖出成本 − 路上丢的货
+// 巴币换汇开销、家庭/宝宝/娱乐开销照记（算进“当月总支出”），但不从利润里扣
 export function monthReport(f, month) {
   const inM = (d) => monthOf(d) === month;
   const rows = shopRows(f).filter((r) => r.month === month);
-  const revenue = r2(rows.filter((r) => r.kind !== 'expense').reduce((s, r) => s + r.amount, 0));
-  const storeExp = r2(rows.filter((r) => r.kind === 'expense' && SHOP_COST_CATS.includes(r.cat)).reduce((s, r) => s + r.amount, 0));
-  const fx = r2(rows.filter((r) => r.fx).reduce((s, r) => s + r.amount, 0));
-  const otherExp = r2(rows.filter((r) => r.kind === 'expense' && !r.fx && !SHOP_COST_CATS.includes(r.cat)).reduce((s, r) => s + r.amount, 0));
-  const ctx = { rates: rateMap(f), alloc: F.pointLots(f).alloc };
-  let shelving = 0;
+  const sum = (arr) => r2(arr.reduce((s, r) => s + r.amount, 0));
+  const localRevenue = sum(rows.filter((r) => r.kind !== 'expense'));
+  const storeBuy = sum(rows.filter((r) => r.kind === 'expense' && r.cat === '店铺打货'));
+  const storeOps = sum(rows.filter((r) => r.kind === 'expense' && r.cat === '店铺开销'));
+  const fx = sum(rows.filter((r) => r.fx));
+  const otherExp = sum(rows.filter((r) => r.kind === 'expense' && !r.fx && !SHOP_COST_CATS.includes(r.cat)));
+  const cc = costContext(f);
   let loss = 0;
-  const why = new Set();
+  let lossPending = false;
   for (const sh of f.shipments) {
     if (sh.status !== 'done' || !inM(sh.arrivedDate)) continue;
-    const c = shipmentCost(sh, f, ctx);
-    if (c.pending) c.why.forEach((w) => why.add(w));
+    const c = shipmentCost(sh, f, cc);
     for (const p of Object.values(c.per)) {
-      if (p.unit != null) shelving += p.n * p.unit;
       const lu = sh.billing === 'arrived' ? p.goodsUnit : p.unit;
-      if (lu != null) loss += p.lost * lu;
+      if (lu != null) loss += p.lost * lu; else if (p.lost) lossPending = true;
     }
   }
-  const sales = chinaSales(f, inM);
-  const profit = r2(revenue - (storeExp || 0) - shelving - loss);
+  const china = chinaSales(f, inM, cc);
+  const why = [];
+  if (china.missing) why.push('有大类卖出了但没有成本（实际和估算都没有），去 设置 → 大类 填成本价');
+  if (lossPending) why.push('有丢货的成本还算不出');
+  const profit = r2(localRevenue + china.total - storeBuy - storeOps - china.cost - loss);
   return {
-    month, revenue, storeExp, fx, otherExp,
-    shelving: r2(shelving), loss: r2(loss), why: [...why],
-    chinaEstimate: sales.total, localRevenue: r2(revenue - sales.total),
-    profit,
+    month, localRevenue, china, storeBuy, storeOps, storeExp: r2(storeBuy + storeOps), fx, otherExp,
+    cogs: china.cost, cogsEst: china.est, loss: r2(loss), why, profit,
   };
 }

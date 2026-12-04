@@ -18,13 +18,16 @@
 </head>
 <body class="has-nav">
   <button id="update" class="update" type="button" hidden>有新版本，点这里更新</button>
-  <main id="main"><div class="card empty">加载中…</div></main>
-  <nav id="nav" class="nav">
-    <a href="#/home" data-tab="home">进货物流</a>
-    <a href="#/china" data-tab="china">中国店铺</a>
-    <a href="#/brazil" data-tab="brazil">巴西店铺</a>
-    <a href="#/settings" data-tab="settings">设置</a>
-  </nav>
+  <div id="app">
+    <header id="top"></header>
+    <div id="scroll"><main id="main"><div class="card empty">加载中…</div></main></div>
+    <nav id="nav" class="nav">
+      <a href="#/home" data-tab="home">进货物流</a>
+      <a href="#/china" data-tab="china">中国店铺</a>
+      <a href="#/brazil" data-tab="brazil">巴西店铺</a>
+      <a href="#/settings" data-tab="settings">设置</a>
+    </nav>
+  </div>
   <input type="file" id="importFile" hidden>
   <div id="toast" class="toast"></div>
   <script type="module" src="./js/app.js"></script>
