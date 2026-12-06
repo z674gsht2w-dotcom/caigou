@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as F from './flow.js';
 import * as M from './money.js';
 
-const VERSION = '0.10.0';
+const VERSION = '0.10.1';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -1955,7 +1955,6 @@ async function saleFormView(id) {
       <div class="kv" style="font-size:18px"><span>合计</span><span id="total">R$0.00</span></div>
       <span class="label">收款方式</span>
       ${chipGroup('payMethod', [['cash', '现金'], ['other', '其他']], cur?.payMethod || 'cash')}
-      <small class="hint">现金部分会算进巴西店铺的“当前总现金”。</small>
       <label class="field">备注（可不填）<textarea name="note" rows="2">${esc(cur?.note ?? '')}</textarea></label>
       <button class="btn orange big" type="submit">${cur ? '保存修改' : '完成'}</button>
     </form>`,
@@ -2113,8 +2112,6 @@ views.brazil = async () => {
   const tm = SHOP.sel || cur;
   const t = M.shopTotals(groups[tm] || []);
   const rep = M.monthReport(f, tm);
-  // 中国店铺销售订单里收现金的部分，也算进“当前总现金”
-  const selCash = M.chinaSales(f, (d) => M.monthOf(d) === tm).cash;
   // 本月：个人支出、结余、净结余（只看本月，不累计）
   const now = groups[cur] || [];
   const nt = M.shopTotals(now);
@@ -2169,24 +2166,20 @@ views.brazil = async () => {
     <div class="sh-totals">
       <div class="sh-total exp"><span>当前总支出</span><strong>R$ ${fmtPt(t.expense)}</strong><span class="sh-personal">个人支出（本月）<br>R$ ${fmtPt(personal)}</span></div>
       <div class="sh-total inc"><span>当前总收入</span><strong>R$ ${fmtPt(t.income)}</strong></div>
-      <div class="sh-total cash"><span>当前总现金</span><strong>R$ ${fmtPt(t.cash + selCash)}</strong></div>
+      <div class="sh-total cash"><span>当前总现金</span><strong>R$ ${fmtPt(t.cash)}</strong></div>
     </div>
     <div class="sh-bal ${balCls(bal)}"><span>当前结余 · 本月<small>总收入 − 总开支</small></span><strong>R$ ${fmtPt(bal)}</strong></div>
     <div class="sh-bal ${balCls(net)}"><span>当前净结余 · 本月<small>不算个人支出</small></span><strong>R$ ${fmtPt(net)}</strong></div>
     <div class="sh-section"><span>最近记录</span><span class="muted">左滑删除</span></div>
     <div class="sh-history">${hist}</div>
-    <div class="sh-section"><span>${monthLabel(repM)} 利润</span><span class="muted">估算</span></div>
+    <div class="sh-section"><span>${monthLabel(repM)} 利润</span><span class="muted">只算巴西店铺</span></div>
     <div class="card">
       ${kv('本地货营业额（收入 + 现金收入）', `<span class="c-green">R$ ${fmtPt(rep.localRevenue)}</span>`)}
-      ${kv(`中国货销售额（${rep.china.count} 单）`, `<span class="c-green">R$ ${fmtPt(rep.china.total)}</span>`)}
       ${kv('店铺打货（本地货）', `<span class="c-red">− R$ ${fmtPt(rep.storeBuy)}</span>`)}
       ${kv('店铺开销', `<span class="c-red">− R$ ${fmtPt(rep.storeOps)}</span>`)}
-      ${kv(`中国货卖出成本${rep.cogsEst ? '（含估算）' : ''}`, `<span class="c-red">− R$ ${fmtPt(rep.cogs)}</span>`)}
-      ${kv('路上丢的货', `<span class="c-red">− R$ ${fmtPt(rep.loss)}</span>`)}
       ${kv('利润', `<span class="${rep.profit < 0 ? 'c-red' : 'c-green'}">R$ ${fmtPt(rep.profit)}</span>`, 'border-top:1px solid #e5e5ea;padding-top:8px;font-size:18px')}
 
-      <small class="hint">中国货卖出成本 = 卖出件数 × 每件加权平均成本${rep.cogsEst ? '；还算不出实际成本的大类先用设置里的成本价（估算）' : ''}。</small>
-      ${rep.why.length ? `<small class="hint warn">${esc(rep.why.join('；'))}。补上后自动重算</small>` : ''}
+      <small class="hint">只算巴西店铺自己的账：本地货营业额 − 店铺打货 − 店铺开销；中国店铺的销售和成本不算在这里。</small>
     </div>
     <div class="btns">
       <a class="btn" href="#/shopimport">导入旧记账数据</a>

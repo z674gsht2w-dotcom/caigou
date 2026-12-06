@@ -349,34 +349,15 @@ export function shopTotals(rows) {
   return t;
 }
 
-// 月利润 = 本地货营业额 + 中国货销售额 − 店铺打货 − 店铺开销 − 中国货卖出成本 − 路上丢的货
-// 巴币换汇开销、家庭/宝宝/娱乐开销照记（算进“当月总支出”），但不从利润里扣
+// 巴西店铺月利润（只算巴西店铺自己的账，和中国店铺完全分开）
+// 月利润 = 本地货营业额（收入 + 现金收入） − 店铺打货 − 店铺开销
+// 家庭/宝宝/娱乐等个人开销照记（算进“当月总支出”），但不从利润里扣
 export function monthReport(f, month) {
-  const inM = (d) => monthOf(d) === month;
   const rows = shopRows(f).filter((r) => r.month === month);
   const sum = (arr) => r2(arr.reduce((s, r) => s + r.amount, 0));
   const localRevenue = sum(rows.filter((r) => r.kind !== 'expense'));
   const storeBuy = sum(rows.filter((r) => r.kind === 'expense' && r.cat === '店铺打货'));
   const storeOps = sum(rows.filter((r) => r.kind === 'expense' && r.cat === '店铺开销'));
   const otherExp = sum(rows.filter(isPersonal));
-  const cc = costContext(f);
-  let loss = 0;
-  let lossPending = false;
-  for (const sh of f.shipments) {
-    if (sh.status !== 'done' || !inM(sh.arrivedDate)) continue;
-    const c = shipmentCost(sh, f, cc);
-    for (const p of Object.values(c.per)) {
-      const lu = sh.billing === 'arrived' ? p.goodsUnit : p.unit;
-      if (lu != null) loss += p.lost * lu; else if (p.lost) lossPending = true;
-    }
-  }
-  const china = chinaSales(f, inM, cc);
-  const why = [];
-  if (china.missing) why.push('有大类卖出了但没有成本（实际和估算都没有），去 设置 → 大类 填成本价');
-  if (lossPending) why.push('有丢货的成本还算不出');
-  const profit = r2(localRevenue + china.total - storeBuy - storeOps - china.cost - loss);
-  return {
-    month, localRevenue, china, storeBuy, storeOps, storeExp: r2(storeBuy + storeOps), otherExp,
-    cogs: china.cost, cogsEst: china.est, loss: r2(loss), why, profit,
-  };
+  return { month, localRevenue, storeBuy, storeOps, storeExp: r2(storeBuy + storeOps), otherExp, profit: r2(localRevenue - storeBuy - storeOps) };
 }
