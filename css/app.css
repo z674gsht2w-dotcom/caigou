@@ -311,3 +311,83 @@ body.batch main { padding-bottom: calc(90px + env(safe-area-inset-bottom)); }
 .sh-bal strong { font-size: 20px; white-space: nowrap; }
 .sh-bal.inc strong { color: #a8e6c1; }
 .sh-bal.exp strong { color: #ffb4a8; }
+
+/* =====================================================================
+   白色风格（参考旧记账本：白底、浅灰卡片、圆角、简洁）
+   字体颜色只用旧记账本的三种：红 #e84d3c 支出 / 绿 #16a05d 收入 / 蓝 #007aff 现金
+   橙色主按钮、蒂芙尼蓝“返回主页”不变
+   ===================================================================== */
+:root {
+  --text: #111; --muted: #8e8e93; --glass: #fff; --glass-line: #e5e5ea; --dark: #f0f0f2;
+  --cream: #fff; --ink: #111; --ink-muted: #8e8e93; --danger: #e84d3c;
+  --red: #e84d3c; --green: #16a05d; --blue: #007aff;
+  color-scheme: light;
+}
+html, body::before { background: #f5f5f7; }
+.c-red { color: var(--red) !important; }
+.c-green { color: var(--green) !important; }
+.c-blue { color: var(--blue) !important; }
+
+/* 卡片：白底 + 很淡的边框和阴影 */
+.card, .stat, .item, .sh-card, .sh-total, .sh-history, .sh-bal, .sh-date, .paycard {
+  background: #fff; border: 1px solid #ececf0; box-shadow: 0 1px 3px rgba(0, 0, 0, .04);
+}
+.card.rows .row + .row, .sh-shell, .sh-month { border-color: #f0f0f2; }
+.sh-row { background: #fff; }
+.thumb { background: #f0f0f2; }
+
+/* 按钮、输入框、选项 */
+.btn { background: #f0f0f2; color: #111; }
+.btn.orange { color: #2b1d14; }
+.btn.danger { color: var(--red); }
+input, select, textarea { background: #fff; border-color: #ddd; color: #111; }
+input:focus, select:focus, textarea:focus { outline-color: var(--blue); }
+.chip { background: #f0f0f2; color: #111; }
+.chip.on { background: #111; color: #fff; }
+.chip.add { background: #fff; border-color: #ccc; color: var(--muted); }
+.tag { background: #f0f0f2; color: #111; }
+.tag.orange { background: #fdecea; color: var(--red); }
+.req, .hint.warn { color: var(--red); }
+.head-act { background: #f0f0f2; color: #111; }
+
+/* 底部四个标签：白色 */
+.nav { background: rgba(255, 255, 255, .94); box-shadow: 0 0 0 1px #e5e5ea inset, 0 2px 14px rgba(0, 0, 0, .06); }
+.nav a { color: var(--muted); }
+.nav a.on { background: #f0f0f2; color: #111; font-weight: 700; }
+.toast { background: #111; color: #fff; }
+
+/* 弹出层 */
+.sh-modal { background: rgba(0, 0, 0, .3); }
+.sh-sheet { background: #f5f5f7; color: #111; }
+.sh-handle { background: #ccc; }
+.sh-catbtn { background: #fff; color: #111; }
+.batchbar { background: rgba(255, 255, 255, .97); box-shadow: 0 0 0 1px #e5e5ea inset, 0 4px 18px rgba(0, 0, 0, .1); }
+body.batch [data-bid].picked { background-color: #eef5ff; }
+
+/* 巴西店铺（旧记账本的样子） */
+.sh-sub { color: var(--muted); }
+.sh-link { color: var(--blue); }
+.sh-switch { background: #e9e9ee; }
+.sh-switch button { color: var(--muted); }
+.sh-switch button.on { background: #fff; color: #111; box-shadow: 0 1px 5px #00000018; }
+.sh-key { background: #f0f0f2; color: var(--blue); }
+.sh-key:active { background: #e5e5ea; }
+.sh-date-editor { background: #fff; }
+.sh-total.exp strong, .sh-money.exp, .sh-bal.exp strong, .sh-total .sh-personal { color: var(--red); }
+.sh-total.inc strong, .sh-money.inc, .sh-bal.inc strong { color: var(--green); }
+.sh-total.cash strong { color: var(--blue); }
+.sh-total .sh-personal { border-top-color: #f0f0f2; }
+.sh-icon { background: #f0f0f2; }
+
+/* 并排的卡片只有一张时，拉满整行 */
+.grid2 > :last-child:nth-child(odd) { grid-column: span 2; }
+
+/* 新建代收点订单 */
+.orderform .grid3 .field { font-size: 16px; font-weight: 600; color: #111; }
+.orderform .grid3 input { font-size: 18px; height: 48px; }
+.paycards { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.paycard { border-radius: 20px; padding: 14px 16px; text-align: left; display: flex; flex-direction: column; gap: 6px; min-height: 80px; color: #111; }
+.paycard.on { border: 2px solid #111; padding: 13px 15px; }
+.pc-t { font-size: 18px; font-weight: 700; }
+.pc-v { font-size: 13px; color: var(--muted); }
+.pc-v b { font-size: 15px; }
