@@ -161,26 +161,28 @@ export function brazilCost(f) {
 
 // ---------- 采购账户 ----------
 // 人民币账户的每一笔进出 [{date, amount(+进 -出), text, href}]
-export function cnyMoves(f, excludeId = null) {
+// since：账户重置的时间，只算这之后新建的记录；acctHide：这条自动流水被左滑删掉了（订单本身保留）
+export function cnyMoves(f, excludeId = null, since = null) {
   const name = (id) => f.byId[id]?.name || '（已删除）';
   const enc = encodeURIComponent;
   const mv = [];
   for (const x of f.items) {
     if (x.id === excludeId) continue;
+    if (since && (x.createdAt || '') < since) continue;
     if (x.type === 'cnyIn') {
       mv.push({ date: x.date, amount: (x.amount || 0) - (x.repay || 0), text: `注入采购资金${x.repay ? `（共 ¥${x.amount}，其中还垫资 ¥${x.repay}）` : ''}${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/cny/edit/${enc(x.id)}`, bid: x.id });
     } else if (x.type === 'loan') {
       mv.push({ date: x.date, amount: x.amount || 0, text: `向个人借入${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/loan/edit/${enc(x.id)}`, bid: x.id });
-    } else if (x.type === 'order' && x.pay === 'paid' && x.paid > 0) {
-      mv.push({ date: x.date, amount: -x.paid, text: `货款 · ${name(x.supplierId)}（${PAY_METHOD[x.payMethod] || ''}）`, href: `#/order/view/${enc(x.id)}` });
+    } else if (x.type === 'order' && x.pay === 'paid' && x.paid > 0 && !x.acctHide) {
+      mv.push({ date: x.date, amount: -x.paid, text: `货款 · ${name(x.supplierId)}（${PAY_METHOD[x.payMethod] || ''}）`, href: `#/order/view/${enc(x.id)}`, swid: `acct:${x.id}`, auto: '订单' });
     } else if (x.type === 'supplierTx' && x.kind !== 'deduct') {
       const sign = x.kind === 'pay' ? -1 : 1;
       mv.push({ date: x.date, amount: sign * (x.amount || 0), text: `${x.kind === 'pay' ? '还供应商货款' : '供应商退款'} · ${name(x.supplierId)}${x.method ? `（${PAY_METHOD[x.method]}）` : ''}`, href: `#/ledger/tx/${enc(x.id)}`, bid: x.id });
-    } else if (x.type === 'shortage' && x.status === 'refunded' && x.resolution?.method === 'account') {
-      mv.push({ date: (x.resolvedAt || '').slice(0, 10), amount: x.resolution.amount || 0, text: `少货退款 · ${name(x.supplierId)}`, href: `#/ledger/s/${enc(x.supplierId)}` });
-    } else if (x.type === 'shipment') {
+    } else if (x.type === 'shortage' && x.status === 'refunded' && x.resolution?.method === 'account' && !x.acctHide) {
+      mv.push({ date: (x.resolvedAt || '').slice(0, 10), amount: x.resolution.amount || 0, text: `少货退款 · ${name(x.supplierId)}`, href: `#/ledger/s/${enc(x.supplierId)}`, swid: `acct:${x.id}`, auto: '少货记录' });
+    } else if (x.type === 'shipment' && !x.acctHide) {
       const fr = paidFreight(x, f);
-      if (fr && fr.currency === 'CNY') mv.push({ date: x.date, amount: -fr.amount, text: `人民币运费 · ${F.shipName(x, f)}`, href: `#/ship/view/${enc(x.id)}` });
+      if (fr && fr.currency === 'CNY') mv.push({ date: x.date, amount: -fr.amount, text: `人民币运费 · ${F.shipName(x, f)}`, href: `#/ship/view/${enc(x.id)}`, swid: `acct:${x.id}`, auto: '这批货' });
     }
   }
   return mv.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
@@ -193,16 +195,18 @@ export function paidFreight(sh, f) {
   return fr.pending || !fr.amount ? null : fr;
 }
 
-export function accountState(f, opening, excludeId = null) {
-  let cny = opening?.cny ?? 0;
-  let debt = opening?.debt ?? 0;
-  for (const m of cnyMoves(f, excludeId)) cny += m.amount;
+export function accountState(f, opening, excludeId = null, since = null) {
+  // 重置以后从 0 算起，不再用期初余额
+  let cny = since ? 0 : opening?.cny ?? 0;
+  let debt = since ? 0 : opening?.debt ?? 0;
+  for (const m of cnyMoves(f, excludeId, since)) cny += m.amount;
   for (const x of f.items) {
     if (x.id === excludeId) continue;
+    if (since && (x.createdAt || '') < since) continue;
     if (x.type === 'cnyIn') debt -= x.repay || 0;
     if (x.type === 'loan') debt += x.amount || 0;
   }
-  return { hasOpening: !!opening, cny: r2(cny), debt: r2(debt) };
+  return { hasOpening: !!opening || !!since, cny: r2(cny), debt: r2(debt) };
 }
 
 // ---------- 供应商账 ----------
@@ -321,16 +325,16 @@ export function chinaSales(f, inPeriod, cc = null) {
 
 // ---------- 巴西店铺账（沿用旧记账器）----------
 // shopRec：{kind: expense 支出 | income 收入 | cash 现金收入, cat, icon, amount, date(完整时间), oldId 旧记账器的编号}
-// “巴币换汇开销”不另存：它就是采购账户的 brlSpend，两边看到的是同一条
-export const FX_CAT = '巴币换汇开销';
+// 巴西店铺的账和采购账户完全独立（巴币换汇只在采购账户里记）
 export const SHOP_COST_CATS = ['店铺打货', '店铺开销'];
+// 个人支出：不属于“店铺打货”和“店铺开销”的支出（家庭、宝宝、娱乐等）
+export const isPersonal = (r) => r.kind === 'expense' && !SHOP_COST_CATS.includes(r.cat);
 const localMonth = (iso) => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
 
 export function shopRows(f) {
   const rows = [];
   for (const x of f.items) {
-    if (x.type === 'shopRec') rows.push({ id: x.id, kind: x.kind, cat: x.cat, icon: x.icon || '', amount: x.amount || 0, at: x.date });
-    else if (x.type === 'brlSpend') rows.push({ id: x.id, kind: 'expense', cat: FX_CAT, icon: '💱', amount: x.brl || 0, at: x.at || `${x.date}T12:00:00`, rate: x.rate, fx: true });
+    if (x.type === 'shopRec' && x.cat !== '巴币换汇开销') rows.push({ id: x.id, kind: x.kind, cat: x.cat, icon: x.icon || '', amount: x.amount || 0, at: x.date });
   }
   for (const r of rows) r.month = localMonth(r.at);
   return rows.sort((a, b) => new Date(b.at) - new Date(a.at) || String(b.id).localeCompare(String(a.id)));
@@ -351,8 +355,7 @@ export function monthReport(f, month) {
   const localRevenue = sum(rows.filter((r) => r.kind !== 'expense'));
   const storeBuy = sum(rows.filter((r) => r.kind === 'expense' && r.cat === '店铺打货'));
   const storeOps = sum(rows.filter((r) => r.kind === 'expense' && r.cat === '店铺开销'));
-  const fx = sum(rows.filter((r) => r.fx));
-  const otherExp = sum(rows.filter((r) => r.kind === 'expense' && !r.fx && !SHOP_COST_CATS.includes(r.cat)));
+  const otherExp = sum(rows.filter(isPersonal));
   const cc = costContext(f);
   let loss = 0;
   let lossPending = false;
@@ -370,7 +373,7 @@ export function monthReport(f, month) {
   if (lossPending) why.push('有丢货的成本还算不出');
   const profit = r2(localRevenue + china.total - storeBuy - storeOps - china.cost - loss);
   return {
-    month, localRevenue, china, storeBuy, storeOps, storeExp: r2(storeBuy + storeOps), fx, otherExp,
+    month, localRevenue, china, storeBuy, storeOps, storeExp: r2(storeBuy + storeOps), otherExp,
     cogs: china.cost, cogsEst: china.est, loss: r2(loss), why, profit,
   };
 }

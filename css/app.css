@@ -288,3 +288,26 @@ body.batch main { padding-bottom: calc(90px + env(safe-area-inset-bottom)); }
 
 /* 连点标签或“返回主页”时不触发双击放大 */
 .nav a, .btn.home { touch-action: manipulation; -webkit-user-select: none; user-select: none; }
+
+/* 连续点击任何地方都不放大（禁止双击缩放） */
+*, *::before, *::after { touch-action: manipulation; }
+
+/* 左滑删除 */
+.swipeable { position: relative; overflow: hidden; touch-action: pan-y; }
+.swipeable.swiped { padding-right: 96px !important; }
+.swdel { position: absolute; top: 0; right: 0; bottom: 0; width: 84px; border: 0; background: #ff3b30; color: #fff; font-size: 15px; font-weight: 700; z-index: 4; }
+.card.rows { overflow: hidden; }
+.card.rows > .row.swipeable { margin: 0 -18px; padding: 0 18px; width: calc(100% + 36px); }
+
+/* 页头右上角的入口（待处理 → 处理历史） */
+.head-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.head-act { flex: none; height: 36px; padding: 0 14px; border-radius: 18px; background: var(--dark); display: flex; align-items: center; font-size: 13px; color: var(--text); }
+
+/* 巴西店铺：个人支出、本月结余 */
+.sh-total .sh-personal { margin: 8px 0 0; padding-top: 7px; border-top: 1px solid rgba(255, 255, 255, .12); font-size: 11px; line-height: 1.35; color: #ffb4a8; }
+.sh-bal { display: flex; justify-content: space-between; align-items: center; gap: 10px; background: var(--glass); border: 1px solid var(--glass-line); border-radius: 18px; padding: 14px 16px; }
+.sh-bal > span { color: var(--muted); font-size: 14px; display: flex; flex-direction: column; }
+.sh-bal small { font-size: 11px; margin-top: 2px; }
+.sh-bal strong { font-size: 20px; white-space: nowrap; }
+.sh-bal.inc strong { color: #a8e6c1; }
+.sh-bal.exp strong { color: #ffb4a8; }

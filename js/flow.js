@@ -20,6 +20,8 @@ export async function loadFlow() {
     categories: by('category'),
     channels: by('channel'),
     sales: by('sale'),
+    stockAdjs: by('stockAdj'),
+    todos: by('todo'),
     byId: Object.fromEntries(items.map((x) => [x.id, x])),
   };
 }
@@ -57,7 +59,8 @@ export function pointLots(f) {
   for (const arr of Object.values(lots)) arr.sort((a, b) => a.at.localeCompare(b.at));
   const alloc = {};
   const over = {};
-  const ships = f.shipments.filter((s) => !s.opening)
+  // stockAdj：代收点库存清除（左滑删除代收点时记），和发货一样按先到先走扣
+  const ships = [...f.shipments.filter((s) => !s.opening), ...(f.stockAdjs || [])]
     .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.createdAt || '').localeCompare(b.createdAt || ''));
   for (const sh of ships) {
     const need = { ...sh.qty };
@@ -127,18 +130,16 @@ export function arrivedWeightRatio(sh, f) {
 function round2(n, d = 2) { const m = 10 ** d; return Math.round(n * m) / m; }
 
 export function stats(f) {
-  const transit = f.orders.filter((o) => o.status === 'transit');
   const stock = pointStock(f);
   const shipT = f.shipments.filter((s) => s.status === 'transit');
   return {
-    courier: { orders: transit.length, pcs: transit.reduce((s, o) => s + sumQty(o.qty), 0) },
     collect: {
-      toCheck: f.orders.filter((o) => o.status === 'check').length,
+      oldOpen: f.orders.filter((o) => o.status !== 'done').length,
       stockPcs: Object.values(stock).reduce((s, q) => s + sumQty(q), 0),
     },
     transit: { batches: shipT.length, pcs: shipT.reduce((s, x) => s + sumQty(x.qty), 0) },
     arrival: { toCheck: f.shipments.filter((s) => s.status === 'check').length, stockPcs: sumQty(brazilStock(f)) },
-    shortages: f.shortages.filter((x) => x.status === 'open').length,
+    todos: (f.todos || []).filter((x) => x.status !== 'done').length,
   };
 }
 
