@@ -11,10 +11,30 @@ export const TX_KIND = { pay: '还款', deduct: '扣款 / 优惠', refund: '退�
 const r2 = (n) => Math.round(n * 100) / 100;
 export const monthOf = (d) => (d || '').slice(0, 7);
 
+// 每月汇率（1 巴币 = ? 人民币），不用手填：
+// 用当月“货款充值开销”的 换回人民币 ÷ 巴币（多笔按金额加权）；当月没有充值就用之前最近一个月的，再没有就用之后最近的。
+// 以前手填过的月汇率还在的，那个月没有充值记录时照用
 export function rateMap(f) {
-  const m = {};
-  for (const x of f.items) if (x.type === 'rate') m[x.month] = x.rate;
-  return m;
+  const base = {};
+  for (const x of f.items) if (x.type === 'rate' && x.rate > 0) base[x.month] = x.rate;
+  const sum = {};
+  for (const x of f.items) {
+    if (x.type !== 'brlSpend' || x.purpose !== 'goods' || !(x.brl > 0) || !(x.cny > 0)) continue;
+    const s = (sum[monthOf(x.date)] ||= { brl: 0, cny: 0 });
+    s.brl += x.brl;
+    s.cny += x.cny;
+  }
+  for (const [m, s] of Object.entries(sum)) base[m] = s.cny / s.brl;
+  const months = Object.keys(base).sort();
+  return new Proxy(base, {
+    get(t, m) {
+      if (typeof m !== 'string' || !months.length) return undefined;
+      if (m in t) return t[m];
+      let pick = months[0];
+      for (const k of months) if (k <= m) pick = k;
+      return t[pick];
+    },
+  });
 }
 
 // ---------- 货款 ----------
@@ -76,7 +96,7 @@ export function shipmentCost(sh, f, ctx = {}) {
   const cats = Object.keys(sh.qty || {});
   const conv = (cny, month) => {
     const r = rates[month];
-    if (!(r > 0)) { why.add(`${month || '?'} 的汇率没填`); return null; }
+    if (!(r > 0)) { why.add('还没有货款充值开销，算不出汇率'); return null; }
     return cny / r;
   };
   // 货款：每个大类换成巴币的合计；有一部分不知道就是 null
@@ -268,7 +288,7 @@ export function lossRows(f) {
       if (fr.pending) frWhy = '运费没填';
       else if (fr.currency === 'CNY') {
         const r = rates[monthOf(sh.date)];
-        if (r > 0) frBRL = fr.amount / r; else frWhy = `${monthOf(sh.date)} 的汇率没填`;
+        if (r > 0) frBRL = fr.amount / r; else frWhy = '还没有货款充值开销，算不出汇率';
       } else frBRL = fr.amount;
     }
     const w = weightFn(sh.qty, f);

@@ -1,6 +1,6 @@
 // 离线支持：把 App 文件存在手机里，断网也能打开。
 // 每次更新 App 都要改下面的版本号，手机才会收到新版本。
-const VERSION = '0.11.0';
+const VERSION = '0.12.0';
 const CACHE = `mailatu-caigou-${VERSION}`;
 const FILES = [
   './',

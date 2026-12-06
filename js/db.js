@@ -176,14 +176,3 @@ export async function counts() {
     log: await p(t.objectStore('log').count()),
   }));
 }
-
-// 格式化：keepTypes 里的资料保留，其余全部删掉；修改记录清空。kvKeep=null 表示 kv 全清
-export function formatData(keepTypes, kvKeep) {
-  return run(['kv', 'items', 'log'], 'readwrite', async (t) => {
-    const items = t.objectStore('items');
-    for (const it of await p(items.getAll())) if (!keepTypes.includes(it.type)) await p(items.delete(it.id));
-    await p(t.objectStore('log').clear());
-    const kv = t.objectStore('kv');
-    for (const row of await p(kv.getAll())) if (!kvKeep || !kvKeep.includes(row.k)) await p(kv.delete(row.k));
-  });
-}

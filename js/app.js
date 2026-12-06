@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as F from './flow.js';
 import * as M from './money.js';
 
-const VERSION = '0.11.0';
+const VERSION = '0.12.0';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -1283,13 +1283,13 @@ views.transit = async () => {
     return `
     <div class="item" data-bid="${esc(s.id)}">
       <a class="item-title" href="#/ship/view/${encodeURIComponent(s.id)}">
-        <span>${esc(F.shipName(s, f))}${s.opening ? ' <span class="tag">期初</span>' : ''}</span><span class="tag">运输中</span></a>
-      <div class="item-sub">${esc(qtyText(f, s.qty))} · 来自 ${esc(nameOf(f, s.pointId))}</div>
+        <span>${esc(F.shipName(s, f))} - 数量 <b class="c-blue">${F.sumQty(s.qty)}</b>${s.opening ? ' <span class="tag">期初</span>' : ''}</span><span class="tag">运输中</span></a>
+      <div class="item-sub">${esc(s.date || '')} 发出${daysSince(s.date) != null ? ` · 已走 ${daysSince(s.date)} 天` : ''} · 来自 ${esc(nameOf(f, s.pointId))}</div>
       <div class="trow"><span class="tno">${s.tracking ? esc(s.tracking) : '还没填单号'}${s.freightMode === 'total' ? '' : ` · ${s.kg != null ? `${s.kg} 公斤` : '公斤待填'}`}</span>
         <span class="tbtns">${s.tracking ? `<button type="button" class="btn" data-copyno="${esc(s.tracking)}">复制</button>`
           : `<a class="btn" href="#/ship/edit/${encodeURIComponent(s.id)}">补填</a>`}
         <button type="button" class="btn orange" data-reach="${esc(s.id)}">到巴西了</button></span></div>
-      <div class="hint">${s.date} 发出 · 运费 ${esc(freightText(fr))}</div>
+      <div class="hint">运费 ${esc(freightText(fr))}</div>
       ${s.note || nImg(s.id) ? `<div class="item-sub">📝 ${esc(s.note || '')}${nImg(s.id) ? ` · 🖼 ${nImg(s.id)} 张图` : ''}</div>` : ''}
     </div>`;
   };
@@ -1336,8 +1336,8 @@ views.arrival = async (parts) => {
     const express = M.isExpressChannel(f.byId[s.channelId]);
     return `
     <div class="item" data-bid="${esc(s.id)}">
-      <a class="item-title" href="#/ship/view/${encodeURIComponent(s.id)}"><span>${esc(F.shipName(s, f))}${s.tracking ? ` ${esc(s.tracking)}` : ''} · 来自 ${esc(nameOf(f, s.pointId))}</span></a>
-      <div class="item-sub">发出：${esc(qtyText(f, s.qty))} · ${esc(s.date || '')} 发货</div>
+      <a class="item-title" href="#/ship/view/${encodeURIComponent(s.id)}"><span>${esc(nameOf(f, s.pointId))} ➡️ ${esc(F.shipName(s, f))} 数量 <b class="c-blue">${F.sumQty(s.qty)}</b></span></a>
+      <div class="item-sub">发出日期 ${esc(s.date || '')}</div>
       ${express ? `<div class="grid2 bottom" data-days="${sid}">
         <label class="field">到达日期<input type="date" name="arr" value="${today()}"></label>
         <label class="field"><span>实际物流天数<b class="req">*</b></span><input name="days" inputmode="numeric" autocomplete="off" value="${daysBetween(s.date, today()) ?? ''}"></label>
@@ -1500,7 +1500,6 @@ async function shipView(id) {
     html: `
     <div class="card">
       ${kv('渠道', `${esc(nameOf(f, s.channelId))}`)}
-      ${s.carrierId || s.carrier ? kv('带货人', esc(F.shipName(s, f))) : ''}
       ${kv('运费算法', BILLING[s.billing] || '')}
       ${kv('来自代收点', esc(nameOf(f, s.pointId)))}
       ${kv('发出日期', esc(s.date))}
@@ -2496,13 +2495,10 @@ views.settings = async (parts) => {
   const sub = parts[1];
   if (sub === 'list') return listView(parts[2]);
   if (sub === 'edit') return editView(parts[2], parts[3]);
-  if (sub === 'rates') return ratesView();
-  if (sub === 'rate') return rateEditView(parts[2]);
 
   if (sub === 'opening') return openingView();
   if (sub === 'openstock') return openStockView(parts[2], parts[3]);
   if (sub === 'pin') return pinView(parts[2]);
-  if (sub === 'format') return formatView();
   if (sub === 'money') {
     return {
       title: '汇款进账户 / 借款 / 还款',
@@ -2535,7 +2531,6 @@ views.settings = async (parts) => {
     sub: '提交和管理',
     nav: true,
     html: `
-    <a class="btn orange big" href="#/settings/rates">提交本月汇率和支出</a>
     <span class="label">记钱</span>
     <div class="card rows">
       ${row('#/settings/money', '汇款进账户 / 借款 / 还款')}
@@ -2575,7 +2570,6 @@ views.settings = async (parts) => {
     <div class="card rows">
       <button type="button" class="row" id="resetCN"><span class="c-red" style="font-weight:600">重置中国店铺数据</span><span class="right">›</span></button>
       <button type="button" class="row" id="resetBR"><span class="c-red" style="font-weight:600">重置巴西店铺数据</span><span class="right">›</span></button>
-      <a class="row" href="#/settings/format"><span class="c-red" style="font-weight:600">格式化</span><span class="right">›</span></a>
     </div>
     <p class="foot">版本 ${VERSION}</p>`,
     bind() {
@@ -2684,78 +2678,6 @@ async function editView(type, idRaw) {
         await db.deleteItem(cur.id, await who());
         toast('已删除');
         go(`#/settings/list/${type}`);
-      });
-    },
-  };
-}
-
-async function ratesView() {
-  const rows = (await db.listType('rate')).sort((a, b) => b.month.localeCompare(a.month));
-
-  const curM = monthKey();
-  const has = rows.some((r) => r.month === curM);
-  return {
-    title: '提交本月汇率和支出',
-    back: ['#/settings', '设置'],
-    html: `
-    <p class="note">每月填一个汇率：当月汇回中国汇款汇率的中间值，不用很精确。货款按供应商发出当月、运费按发往巴西当月换算成巴币；以后月份的汇率不影响已经算好的。</p>
-    <a class="btn orange big" href="#/settings/rate/${has ? curM : 'new'}">${has ? `修改本月（${curM}）汇率` : `填本月（${curM}）汇率`}</a>
-    <span class="label">每月汇率</span>
-    ${rows.length ? `<div class="card rows">${rows.map((r) => `
-      <a class="row" href="#/settings/rate/${r.month}"><span>${r.month}</span><span class="right">1 巴币 = ${num2(r.rate, 4)} 元 ›</span></a>`).join('')}</div>`
-      : '<div class="card empty">还没有汇率</div>'}
-    <span class="label">支出</span>
-    <p class="note">店铺的收入和支出在“巴西店铺”页记（和旧记账器一样）。月报自动从那里算，不用再在这里填。</p>
-    <a class="btn" href="#/brazil">去巴西店铺记账</a>`,
-  };
-}
-
-async function rateEditView(m) {
-  const isNew = m === 'new';
-  const cur = isNew ? null : await db.getItem(`rate-${m}`);
-  const fields = [
-    { k: 'month', label: '月份', type: 'month', req: true },
-    { k: 'rate', label: '1 巴币 = ? 人民币', type: 'num', req: true, unit: '元', hint: '例如 1 巴币换 1.30 元，就填 1.30' },
-  ];
-  return {
-    title: cur ? `${m} 汇率` : '填汇率',
-    back: ['#/settings/rates', '汇率和支出'],
-    html: `
-    <form id="f" class="card form">
-      ${fieldHTML(fields[0], cur?.month ?? monthKey())}
-      ${fieldHTML(fields[1], cur?.rate)}
-      <div class="hint" id="inv"></div>
-      <button class="btn orange big" type="submit">保存</button>
-    </form>
-    ${cur ? '<button type="button" class="btn block danger" id="del">删除这个月的汇率</button>' : ''}`,
-    bind() {
-      const inv = () => {
-        const n = parseNum($('#f_rate').value);
-        $('#inv').textContent = n > 0 ? `反过来：1 元 = ${num2(1 / n, 4)} 巴币` : '';
-      };
-      $('#f_rate').addEventListener('input', inv);
-      inv();
-      if (cur) $('#f_month').disabled = true;
-      $('#f').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        try {
-          if (cur) $('#f_month').disabled = false;
-          const d = readForm(e.target, fields);
-          if (cur) $('#f_month').disabled = true;
-          if (!/^\d{4}-\d{2}$/.test(d.month)) throw new Error('月份格式不对');
-          if (!(d.rate > 0)) throw new Error('汇率要大于 0');
-          if ((d.rate < 0.3 || d.rate > 5) && !confirm(`1 巴币 = ${d.rate} 元，看起来不太对（是不是填反了？）。仍然保存？`)) return;
-          const id = `rate-${d.month}`;
-          if (!cur && await db.getItem(id)) throw new Error(`${d.month} 已经有汇率了，请点进去修改`);
-          await db.saveItem({ ...(cur || {}), id, type: 'rate', month: d.month, rate: d.rate }, await who());
-          toast('已保存');
-          go('#/settings/rates');
-        } catch (err) { alert(err.message); }
-      });
-      $('#del')?.addEventListener('click', async () => {
-        if (!confirm(`删除 ${m} 的汇率？`)) return;
-        await db.deleteItem(cur.id, await who());
-        go('#/settings/rates');
       });
     },
   };
@@ -2948,10 +2870,9 @@ async function pinView(next) {
   const pinInput = (name, label) => `<label class="field">${label}<input name="${name}" type="password" inputmode="numeric" autocomplete="off" maxlength="6"></label>`;
   return {
     title: has ? '修改删除密码' : '设置删除密码',
-    sub: '重置店铺数据、删除有库存的代收点、格式化时要输入',
+    sub: '重置店铺数据、删除有库存的代收点时要输入',
     back: ['#/settings', '设置'],
     html: `
-    ${next === 'format' && !has ? '<div class="card"><span class="hint warn">格式化之前要先设置密码。</span></div>' : ''}
     <form id="f" class="card form">
       ${has ? pinInput('old', '现在的密码') : ''}
       ${pinInput('p1', `${has ? '新' : ''}密码（4 到 6 位数字）`)}
@@ -2968,7 +2889,7 @@ async function pinView(next) {
         if (fm.p1.value !== fm.p2.value) return alert('两次输入的不一样');
         await savePin(fm.p1.value);
         toast('密码已保存');
-        go(next === 'format' ? '#/settings/format' : '#/settings');
+        go('#/settings');
       });
     },
   };
@@ -3035,70 +2956,8 @@ function cascade(ids, f) {
 
 const UNDO_DAYS = 7;
 
-// ---------- 格式化 ----------
+// 设置里的选项：两个重置按钮都不动
 const KEEP_TYPES = ['supplier', 'point', 'carrier', 'channel', 'category', 'rate', 'openStock'];
-const KEEP_KV = ['opening', 'who', 'pin', 'seeded', 'reminderDays', 'lastBackup'];
-
-async function formatView() {
-  if (!(await db.getKV('pin'))) {
-    return {
-      title: '格式化',
-      back: ['#/settings', '设置'],
-      html: `<div class="card"><span class="hint warn">格式化之前要先设置删除密码。</span></div>
-        <a class="btn orange big" href="#/settings/pin/format">去设置密码</a>`,
-    };
-  }
-  return {
-    title: '格式化',
-    sub: '危险操作，清掉的数据只能用备份文件恢复',
-    back: ['#/settings', '设置'],
-    html: `
-    <span class="label">选一种</span>
-    <div class="card rows">
-      <button type="button" class="row" data-mode="records"><span>只清空记录<br><small class="hint">订单、发货、销售、账目都清掉；保留供应商、代收点、带货人、渠道、各大类价格、汇率、期初余额和期初库存</small></span><span class="right" id="m_records"></span></button>
-      <button type="button" class="row" data-mode="all"><span>全部清空<br><small class="hint">回到刚装好的样子，连设置和密码都清掉</small></span><span class="right" id="m_all"></span></button>
-    </div>
-    <button type="button" class="btn orange big" id="step1" disabled>下一步：先导出备份</button>
-    <form id="step2" class="card form" hidden>
-      <span class="hint">备份已导出，请确认它存好了。</span>
-      <label class="field">删除密码<input name="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="6"></label>
-      <label class="field">手动输入“确认清空”四个字<input name="word" autocomplete="off"></label>
-      <button class="btn danger-fill big" type="submit">执行格式化</button>
-    </form>
-    <div class="card"><span class="item-title">忘记密码怎么办</span><span class="hint">${FORGOT_PIN}</span></div>`,
-    bind() {
-      let mode = null;
-      $$('[data-mode]').forEach((b) => b.addEventListener('click', () => {
-        mode = b.dataset.mode;
-        $('#m_records').textContent = mode === 'records' ? '✓ 已选' : '';
-        $('#m_all').textContent = mode === 'all' ? '✓ 已选' : '';
-        $('#step1').disabled = false;
-        $('#step2').hidden = true;
-      }));
-      $('#step1').addEventListener('click', async () => {
-        if (!mode) return;
-        const ok = await doExport({ stay: true });
-        if (ok) { $('#step2').hidden = false; $('#step2 [name=pin]').focus(); }
-      });
-      $('#step2').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        if (!(await checkPin(e.target.pin.value))) return alert('密码不对');
-        if (e.target.word.value.trim() !== '确认清空') return alert('请手动输入“确认清空”四个字');
-        if (mode === 'all') {
-          await db.formatData([], null);
-          await seedIfNeeded();
-        } else {
-          await db.formatData(KEEP_TYPES, KEEP_KV);
-        }
-        SHOP.inited = false;
-        SHOP.amt = '';
-        toast('已格式化', 2500);
-        go('#/home');
-        render();
-      });
-    },
-  };
-}
 
 // ---------- 重置中国店铺 / 巴西店铺的数据：要密码，重置前在本机自动备份，7 天内可撤销，两边互不影响 ----------
 const SHOP_SIDE = { cn: '中国店铺', br: '巴西店铺' };
@@ -3360,7 +3219,7 @@ async function undoPointDel(rec) {
 // ---------- 新建 / 录入：从屏幕下方升起的半屏面板，保存后收回，停在原页面 ----------
 const SHEET = { el: null };
 const isFormRoute = (p) => p.includes('new') || p.includes('edit') || (p[0] === 'sendout' && p[1] === 'opening')
-  || (p[0] === 'ledger' && p[1] === 'tx') || (p[0] === 'settings' && ['rate', 'openstock'].includes(p[1]));
+  || (p[0] === 'ledger' && p[1] === 'tx') || (p[0] === 'settings' && p[1] === 'openstock');
 const routeParts = (h) => (h.replace(/^#\/?/, '') || 'home').split('/');
 
 function closeFormSheet() {

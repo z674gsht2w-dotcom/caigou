@@ -26,8 +26,8 @@ export async function loadFlow() {
   };
 }
 
-// 一批货的称呼：人带就是带货人的名字，其他是渠道名
-export const shipName = (sh, f) => (sh.carrierId && f.byId[sh.carrierId]?.name) || sh.carrier || f.byId[sh.channelId]?.name || '（已删除）';
+// 一批货的称呼：渠道名（人带也只显示“人带”）
+export const shipName = (sh, f) => f.byId[sh.channelId]?.name || '（已删除）';
 
 export const SHIP_STATUS = { transit: '运往巴西', check: '到了待核对', done: '已到货' };
 
