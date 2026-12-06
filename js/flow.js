@@ -106,6 +106,13 @@ export function brazilStock(f, excludeSaleId = null) {
 // 返回 {amount, currency, pending(待定), estimate(还没到货的预计), chargedKg}
 export function shipmentFreight(sh, f) {
   const currency = sh.currency || 'BRL';
+  // 直接输入运费：按到达付的（人带）到货后按 实际到货 ÷ 发出 的比例结算
+  if (sh.freightMode === 'total') {
+    if (sh.freightTotal == null) return { amount: null, currency, pending: true };
+    if (sh.billing !== 'arrived') return { amount: round2(sh.freightTotal), currency, pending: false };
+    if (sh.status !== 'done') return { amount: round2(sh.freightTotal), currency, pending: false, estimate: true };
+    return { amount: round2(sh.freightTotal * arrivedWeightRatio(sh, f)), currency, pending: false };
+  }
   if (sh.kg == null || sh.pricePerKg == null) return { amount: null, currency, pending: true };
   if (sh.billing !== 'arrived') {
     return { amount: round2(sh.kg * sh.pricePerKg), currency, chargedKg: sh.kg, pending: false };

@@ -269,18 +269,8 @@ input:disabled { opacity: .6; }
 .sh-catbtn { border: 0; background: var(--glass); color: var(--text); border-radius: 20px; padding: 17px 12px; text-align: left; font-size: 17px; font-weight: 650; min-height: 56px; }
 .sh-catbtn span { font-size: 23px; margin-right: 8px; }
 
-/* 批量删除 */
 .holdable { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .btn.danger-fill { background: #e5483b; color: #fff; font-weight: 600; }
-body.batch [data-bid] { position: relative; padding-left: 50px !important; cursor: pointer; }
-body.batch [data-bid]::before { content: ''; position: absolute; left: 14px; top: 50%; width: 22px; height: 22px; margin-top: -11px; border-radius: 7px; border: 2px solid var(--muted); z-index: 3; }
-body.batch [data-bid].picked::before { content: '✓'; background: var(--orange); border-color: var(--orange); color: var(--ink); font-size: 15px; font-weight: 700; display: grid; place-items: center; }
-body.batch [data-bid].picked { background-color: rgba(245, 160, 111, .14); }
-body.batch .sh-shell[data-bid] .sh-row { background: transparent; transform: none !important; }
-body.batch .sh-del { display: none; }
-body.batch .nav { display: none; }
-.batchbar { position: fixed; z-index: 45; left: 12px; right: 12px; bottom: calc(10px + env(safe-area-inset-bottom)); display: grid; grid-template-columns: 1fr 1.6fr 1fr; gap: 8px; padding: 8px; border-radius: 28px; background: rgba(46, 32, 24, .94); box-shadow: 0 4px 18px rgba(0, 0, 0, .4); }
-body.batch main { padding-bottom: calc(90px + env(safe-area-inset-bottom)); }
 
 /* 选择框里的“＋ 添加” */
 .chip.add { background: transparent; border: 1px dashed rgba(255, 247, 239, .45); color: var(--muted); }
@@ -361,8 +351,6 @@ input:focus, select:focus, textarea:focus { outline-color: var(--blue); }
 .sh-sheet { background: #f5f5f7; color: #111; }
 .sh-handle { background: #ccc; }
 .sh-catbtn { background: #fff; color: #111; }
-.batchbar { background: rgba(255, 255, 255, .97); box-shadow: 0 0 0 1px #e5e5ea inset, 0 4px 18px rgba(0, 0, 0, .1); }
-body.batch [data-bid].picked { background-color: #eef5ff; }
 
 /* 巴西店铺（旧记账本的样子） */
 .sh-sub { color: var(--muted); }
@@ -455,3 +443,9 @@ body.kb .fs-body { padding-bottom: 20px; }
 }
 .undobar.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
 .undobar button { border: 0; background: #fff; color: #111; font-weight: 700; font-size: 15px; padding: 7px 14px; border-radius: 10px; }
+
+/* 丢件分析的细条 */
+.barrow { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; }
+.bar { height: 6px; border-radius: 3px; background: #f0f0f2; overflow: hidden; }
+.bar i { display: block; height: 100%; border-radius: 3px; background: var(--red); }
+.grid2.bottom { align-items: end; }

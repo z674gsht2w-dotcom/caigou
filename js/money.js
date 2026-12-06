@@ -171,24 +171,24 @@ export function cnyMoves(f, excludeId = null, since = null) {
     if (x.id === excludeId) continue;
     if (since && (x.createdAt || '') < since) continue;
     if (x.type === 'cnyIn') {
-      mv.push({ date: x.date, amount: (x.amount || 0) - (x.repay || 0), text: `注入采购资金${x.repay ? `（共 ¥${x.amount}，其中还垫资 ¥${x.repay}）` : ''}${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/cny/edit/${enc(x.id)}`, bid: x.id });
+      mv.push({ at: x.createdAt || '', date: x.date, amount: (x.amount || 0) - (x.repay || 0), text: `注入采购资金${x.repay ? `（共 ¥${x.amount}，其中还垫资 ¥${x.repay}）` : ''}${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/cny/edit/${enc(x.id)}`, bid: x.id });
     } else if (x.type === 'cnyOut') {
-      mv.push({ date: x.date, amount: -(x.amount || 0), text: `手动支出${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/out/edit/${enc(x.id)}`, bid: x.id });
+      mv.push({ at: x.createdAt || '', date: x.date, amount: -(x.amount || 0), text: `手动支出${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/out/edit/${enc(x.id)}`, bid: x.id });
     } else if (x.type === 'loan') {
-      mv.push({ date: x.date, amount: x.amount || 0, text: `向个人借入${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/loan/edit/${enc(x.id)}`, bid: x.id });
+      mv.push({ at: x.createdAt || '', date: x.date, amount: x.amount || 0, text: `向个人借入${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/loan/edit/${enc(x.id)}`, bid: x.id });
     } else if (x.type === 'order' && x.pay === 'paid' && x.paid > 0 && !x.acctHide) {
-      mv.push({ date: x.date, amount: -x.paid, text: `货款 · ${name(x.supplierId)}（${PAY_METHOD[x.payMethod] || ''}）`, href: `#/order/view/${enc(x.id)}`, swid: `acct:${x.id}`, auto: '订单' });
+      mv.push({ at: x.createdAt || '', date: x.date, amount: -x.paid, text: `货款 · ${name(x.supplierId)}（${PAY_METHOD[x.payMethod] || ''}）`, href: `#/order/view/${enc(x.id)}`, swid: `acct:${x.id}`, auto: '订单' });
     } else if (x.type === 'supplierTx' && x.kind !== 'deduct') {
       const sign = x.kind === 'pay' ? -1 : 1;
-      mv.push({ date: x.date, amount: sign * (x.amount || 0), text: `${x.kind === 'pay' ? '还供应商货款' : '供应商退款'} · ${name(x.supplierId)}${x.method ? `（${PAY_METHOD[x.method]}）` : ''}`, href: `#/ledger/tx/${enc(x.id)}`, bid: x.id });
+      mv.push({ at: x.createdAt || '', date: x.date, amount: sign * (x.amount || 0), text: `${x.kind === 'pay' ? '还供应商货款' : '供应商退款'} · ${name(x.supplierId)}${x.method ? `（${PAY_METHOD[x.method]}）` : ''}`, href: `#/ledger/tx/${enc(x.id)}`, bid: x.id });
     } else if (x.type === 'shortage' && x.status === 'refunded' && x.resolution?.method === 'account' && !x.acctHide) {
-      mv.push({ date: (x.resolvedAt || '').slice(0, 10), amount: x.resolution.amount || 0, text: `少货退款 · ${name(x.supplierId)}`, href: `#/ledger/s/${enc(x.supplierId)}`, swid: `acct:${x.id}`, auto: '少货记录' });
+      mv.push({ at: x.createdAt || '', date: (x.resolvedAt || '').slice(0, 10), amount: x.resolution.amount || 0, text: `少货退款 · ${name(x.supplierId)}`, href: `#/ledger/s/${enc(x.supplierId)}`, swid: `acct:${x.id}`, auto: '少货记录' });
     } else if (x.type === 'shipment' && !x.acctHide) {
       const fr = paidFreight(x, f);
-      if (fr && fr.currency === 'CNY') mv.push({ date: x.date, amount: -fr.amount, text: `人民币运费 · ${F.shipName(x, f)}`, href: `#/ship/view/${enc(x.id)}`, swid: `acct:${x.id}`, auto: '这批货' });
+      if (fr && fr.currency === 'CNY') mv.push({ at: x.createdAt || '', date: x.date, amount: -fr.amount, text: `人民币运费 · ${F.shipName(x, f)}`, href: `#/ship/view/${enc(x.id)}`, swid: `acct:${x.id}`, auto: '这批货' });
     }
   }
-  return mv.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  return mv.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.at || '').localeCompare(a.at || ''));
 }
 
 // 已经要付的运费：按发出重量的填了就算；按到达重量的到货核对后才算
@@ -224,28 +224,104 @@ export function supplierLedger(f, sid) {
     const pcs = F.sumQty(o.qty);
     if (o.amount == null) {
       pending++;
-      lines.push({ date: o.date, delta: 0, text: `货款待定 · ${pcs} 件${o.tracking ? ` · ${o.tracking}` : ''}`, href, pending: true });
+      lines.push({ at: o.createdAt || '', date: o.date, delta: 0, text: `货款待定 · ${pcs} 件${o.tracking ? ` · ${o.tracking}` : ''}`, href, pending: true });
     } else {
-      lines.push({ date: o.date, delta: o.amount, text: `货款 · ${pcs} 件${o.tracking ? ` · ${o.tracking}` : ''}`, href });
+      lines.push({ at: o.createdAt || '', date: o.date, delta: o.amount, text: `货款 · ${pcs} 件${o.tracking ? ` · ${o.tracking}` : ''}`, href });
     }
-    if (o.pay === 'paid' && o.paid > 0) lines.push({ date: o.date, delta: -o.paid, text: `下单时付款（${PAY_METHOD[o.payMethod] || ''}）`, href });
+    if (o.pay === 'paid' && o.paid > 0) lines.push({ at: o.createdAt || '', date: o.date, delta: -o.paid, text: `下单时付款（${PAY_METHOD[o.payMethod] || ''}）`, href });
   }
   for (const s of f.shortages) {
     if (s.supplierId !== sid || s.status !== 'refunded') continue;
     const r = s.resolution || {};
     const date = (s.resolvedAt || '').slice(0, 10);
     const href = `#/order/view/${enc(s.orderId)}`;
-    if (r.method === 'account') lines.push({ date, delta: 0, text: `少货退款 ¥${r.amount} 已退回人民币账户（不影响欠款）`, href });
-    else lines.push({ date, delta: -(r.amount || 0), text: r.method === 'unpaid' ? '少货退款：货款直接少付' : '少货退款：挂账抵下次货款', href });
+    if (r.method === 'account') lines.push({ at: s.createdAt || '', date, delta: 0, text: `少货退款 ¥${r.amount} 已退回人民币账户（不影响欠款）`, href });
+    else lines.push({ at: s.createdAt || '', date, delta: -(r.amount || 0), text: r.method === 'unpaid' ? '少货退款：货款直接少付' : '少货退款：挂账抵下次货款', href });
   }
   for (const x of f.items) {
     if (x.type !== 'supplierTx' || x.supplierId !== sid) continue;
     const sign = x.kind === 'refund' ? 1 : -1;
-    lines.push({ date: x.date, delta: sign * (x.amount || 0), text: `${TX_KIND[x.kind]}${x.method && x.kind !== 'deduct' ? `（${PAY_METHOD[x.method]}）` : ''}${x.note ? ` · ${x.note}` : ''}`, href: `#/ledger/tx/${enc(x.id)}`, bid: x.id });
+    lines.push({ at: x.createdAt || '', date: x.date, delta: sign * (x.amount || 0), text: `${TX_KIND[x.kind]}${x.method && x.kind !== 'deduct' ? `（${PAY_METHOD[x.method]}）` : ''}${x.note ? ` · ${x.note}` : ''}`, href: `#/ledger/tx/${enc(x.id)}`, bid: x.id });
   }
-  lines.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  lines.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.at || '').localeCompare(a.at || ''));
   const balance = r2(lines.reduce((s, l) => s + l.delta, 0));
   return { lines, balance, pending };
+}
+
+// ---------- 路上丢的货：一律算我自己的损失（没有“对方赔偿”）----------
+// 渠道名称里有“快递”两个字的，就是快递类渠道
+export const isExpressChannel = (ch) => /快递/.test(ch?.name || '');
+
+// 每一条丢件（一批货的一个大类）。货品估价 = 设置里的成本估价 × 件数（没设 = null）
+// 快递类：损失 = 货品估价 + 这票分摊到丢件上的运费；人带（按到达付）：运费只按到达的部分结算，损失只算货品估价；
+// 其他渠道（空运/海运等）：损失按货品估价，运费按原来的结算方式，不额外计入
+export function lossRows(f) {
+  const rates = rateMap(f);
+  const rows = [];
+  for (const sh of f.shipments) {
+    if (sh.status !== 'done' || !F.sumQty(sh.lost)) continue;
+    const express = isExpressChannel(f.byId[sh.channelId]);
+    let frBRL = null;
+    let frWhy = '';
+    if (express) {
+      const fr = F.shipmentFreight(sh, f);
+      if (fr.pending) frWhy = '运费没填';
+      else if (fr.currency === 'CNY') {
+        const r = rates[monthOf(sh.date)];
+        if (r > 0) frBRL = fr.amount / r; else frWhy = `${monthOf(sh.date)} 的汇率没填`;
+      } else frBRL = fr.amount;
+    }
+    const w = weightFn(sh.qty, f);
+    const sentW = Object.keys(sh.qty || {}).reduce((s, c) => s + sh.qty[c] * w(c), 0);
+    for (const [cat, n] of Object.entries(sh.lost)) {
+      if (!n) continue;
+      const cp = f.byId[cat]?.costPrice;
+      const goods = cp == null ? null : r2(cp * n);
+      const freight = express ? (frBRL == null ? null : r2(sentW ? (frBRL * n * w(cat)) / sentW : 0)) : 0;
+      rows.push({
+        id: `${sh.id}:${cat}`, shipId: sh.id, cat, n, date: sh.arrivedDate || (sh.arrivedAt || '').slice(0, 10), at: sh.arrivedAt || '',
+        pointId: sh.pointId, channelId: sh.channelId, express, goods, freight, frWhy,
+        value: goods == null || freight == null ? null : r2(goods + freight),
+      });
+    }
+  }
+  return rows.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.at || '').localeCompare(a.at || ''));
+}
+
+// 丢件分析：总数、总估算损失、按渠道占比（丢件 ÷ 已到货批次的发出总数）、按代收点、按月
+export function lossStats(f, rows) {
+  const known = rows.filter((r) => r.value != null);
+  const byChannel = {};
+  for (const sh of f.shipments) {
+    if (sh.status !== 'done') continue;
+    const c = (byChannel[sh.channelId] ||= { sent: 0, lost: 0 });
+    c.sent += F.sumQty(sh.qty);
+    c.lost += F.sumQty(sh.lost);
+  }
+  const byPoint = {};
+  const byMonth = {};
+  for (const r of rows) {
+    byPoint[r.pointId] = (byPoint[r.pointId] || 0) + r.n;
+    const m = (byMonth[monthOf(r.date)] ||= { n: 0, value: 0 });
+    m.n += r.n;
+    if (r.value != null) m.value = r2(m.value + r.value);
+  }
+  return {
+    total: rows.reduce((s, r) => s + r.n, 0), value: r2(known.reduce((s, r) => s + r.value, 0)), unknown: rows.length - known.length,
+    byChannel, byPoint, byMonth,
+  };
+}
+
+// 快递效率：快递类渠道已到货、填了实际物流天数的批次
+export function expressStats(f) {
+  return f.channels.filter(isExpressChannel).map((ch) => {
+    const days = f.shipments.filter((s) => s.channelId === ch.id && s.status === 'done' && s.transitDays != null).map((s) => s.transitDays);
+    return {
+      ch, n: days.length,
+      avg: days.length ? Math.round((days.reduce((a, b) => a + b, 0) / days.length) * 10) / 10 : null,
+      min: days.length ? Math.min(...days) : null, max: days.length ? Math.max(...days) : null,
+    };
+  });
 }
 
 // ---------- 巴币：运费 ----------
