@@ -452,3 +452,6 @@ body.kb .fs-body { padding-bottom: 20px; }
 .bar { height: 6px; border-radius: 3px; background: #f0f0f2; overflow: hidden; }
 .bar i { display: block; height: 100%; border-radius: 3px; background: var(--red); }
 .grid2.bottom { align-items: end; }
+
+/* 进货物流、中国店铺：主标题和主页三张卡片标题一样大 */
+body.small-title #top h1, body.small-title.home-fill #top h1 { font-size: 17px; font-weight: 600; }

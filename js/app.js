@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as F from './flow.js';
 import * as M from './money.js';
 
-const VERSION = '0.12.2';
+const VERSION = '0.12.3';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -261,6 +261,7 @@ views.home = async () => {
   };
   return {
     title: '进货物流',
+    smallTitle: true,
     sub: `中国采购 · ${d.getMonth() + 1}月`,
     nav: true,
     fill: true,
@@ -622,9 +623,9 @@ function qtyText(f, q) {
 // 下拉选择（手机上弹出系统菜单，当前项带勾）；addType：最后一项“＋ 添加……”，新增的同时存进设置
 // 没有指定选哪个时，默认带上一次选的（只记在本机）
 const lastPick = (name) => { try { return localStorage.getItem(`pick:${name}`) || ''; } catch { return ''; } };
-function chipGroup(name, opts, sel, addType) {
+function chipGroup(name, opts, sel, addType, remember = true) {
   let auto = false;
-  if (sel == null || sel === '') {
+  if (remember && (sel == null || sel === '')) {
     const last = lastPick(name);
     if (last && opts.some(([v]) => v === last)) { sel = last; auto = true; }
   }
@@ -938,9 +939,9 @@ async function orderFormView(idRaw) {
     <form id="f" class="form orderform">
       <div class="steps" id="steps">${['供应商', '代收点', '数量', '备注', '货款'].map((t, i) => `<button type="button" data-step="${i + 1}"><b>${i + 1}</b>${t}</button>`).join('')}</div>
       <span class="label" id="st1">供应商</span>
-      ${chipGroup('supplierId', sups.map((s) => [s.id, s.name]), cur?.supplierId ?? (sups.length === 1 ? sups[0].id : ''), 'supplier')}
+      ${chipGroup('supplierId', sups.map((s) => [s.id, s.name]), cur?.supplierId ?? '', 'supplier', !!cur)}
       <span class="label" id="st2">代收点</span>
-      ${chipGroup('pointId', pts.map((x) => [x.id, x.name]), cur?.pointId ?? (pts.length === 1 ? pts[0].id : ''), 'point')}
+      ${chipGroup('pointId', pts.map((x) => [x.id, x.name]), cur?.pointId ?? '', 'point', !!cur)}
       <span class="label" id="st3">数量（各大类，没有的留空）</span>
       ${qtyGrid(cats, cur?.qty, 'q_', locked, true)}
       ${locked ? '<small class="hint warn">这单的货已经有一部分发往巴西了（或有旧的少货记录），数量不能再改。</small>' : ''}
@@ -1042,9 +1043,8 @@ views.courier = async () => {
 views.collect = async () => {
   const f = await F.loadFlow();
   const stock = F.pointStock(f);
-  const hidden = await db.getKV('stockHidden', {});
-  // 左滑删掉的代收点这里不再显示；以后又有库存了会重新出现
-  const pts = f.points.filter((p) => F.sumQty(stock[p.id]) > 0 || (p.active !== false && !hidden[p.id])).sort(byCreated);
+  // 只显示有库存的代收点；库存为 0 的不显示
+  const pts = f.points.filter((p) => F.sumQty(stock[p.id]) > 0).sort(byCreated);
   const old = f.orders.filter((o) => o.status !== 'done').sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
   const oldCard = (o) => `
     <div class="item" data-bid="${esc(o.id)}">
@@ -1058,7 +1058,6 @@ views.collect = async () => {
     sub: '代收点库存',
     back: ['#/home', '进货物流'],
     html: `
-    <span class="label">代收点库存</span>
     ${pts.length ? `<div class="card rows">${pts.map((p) => `
       <a class="row" href="#/sendout/${encodeURIComponent(p.id)}" data-swid="pt:${esc(p.id)}"><span class="muted">${esc(p.name)} ›</span><span><b>${esc(qtyText(f, stock[p.id]))}</b></span></a>`).join('')}</div>
       <span class="hint">点代收点的名字，记一次发货</span>` : '<div class="card empty">还没有代收点库存</div>'}
@@ -1963,6 +1962,7 @@ views.china = async (parts) => {
       <span class="right ${x.payMethod === 'cash' ? 'c-blue' : 'c-green'}">${fmtBRL(x.total)}${x.payMethod === 'cash' ? ' 现金' : ''} ›</span></a>`;
   return {
     title: '中国店铺',
+    smallTitle: true,
     sub: `销售与库存 · ${subM}`,
     nav: true,
     html: `
@@ -3286,6 +3286,7 @@ async function render() {
   $('#main').innerHTML = v.html + (v.nav ? '' : '<a class="btn home block" href="#/home">返回主页</a>');
   $('#main').classList.toggle('fill', !!v.fill);
   document.body.classList.toggle('home-fill', !!v.fill);
+  document.body.classList.toggle('small-title', !!v.smallTitle);
   document.title = `${v.title} · Mailatu 采购`;
   const nav = $('#nav');
   nav.hidden = !v.nav;
