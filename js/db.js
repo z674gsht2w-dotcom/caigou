@@ -55,7 +55,7 @@ export function uid(prefix) {
 
 export async function getKV(k, def = null) {
   const row = await run(['kv'], 'readonly', (t) => p(t.objectStore('kv').get(k)));
-  return row ? row.v : def;
+  return row && row.v != null ? row.v : def; // 重置时会把值清成 null，这时也用默认值
 }
 
 export function setKV(k, v) {

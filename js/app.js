@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as F from './flow.js';
 import * as M from './money.js';
 
-const VERSION = '0.12.0';
+const VERSION = '0.12.1';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -267,9 +267,9 @@ views.home = async () => {
     html: `
     <a class="btn orange hero" href="#/order/new">＋ 新建代收点订单</a>
     <div class="grid2">
-      ${stat('#/collect', '代收点', big(st.collect.stockPcs, `${st.collect.stockPcs} 件`, 'c-blue', '无库存'), st.collect.oldOpen ? `另有 ${st.collect.oldOpen} 单旧订单没入库` : '点进去记发货')}
-      ${stat('#/transit', '巴西在途', big(st.transit.batches, `${st.transit.batches} 批`, 'c-blue', '无在途'), st.transit.pcs ? `${st.transit.pcs} 件在路上` : '没有货在路上')}
-      ${stat('#/arrival', '巴西到货', big(st.arrival.toCheck, `${st.arrival.toCheck} 批待核对`, 'c-green', '无待核对'), `巴西库存 ${st.arrival.stockPcs} 件`, 'wide')}
+      ${stat('#/collect', '🏠 代收点', big(st.collect.stockPcs, `${st.collect.stockPcs} 件`, 'c-blue', '无库存'), st.collect.oldOpen ? `另有 ${st.collect.oldOpen} 单旧订单没入库` : '点进去记发货')}
+      ${stat('#/transit', '🛫 巴西在途', big(st.transit.batches, `${st.transit.batches} 批`, 'c-blue', '无在途'), st.transit.pcs ? `${st.transit.pcs} 件在路上` : '没有货在路上')}
+      ${stat('#/arrival', '🛬 巴西到货', big(st.arrival.toCheck, `${st.arrival.toCheck} 批待核对`, 'c-green', '无待核对'), `巴西库存 ${st.arrival.stockPcs} 件`, 'wide')}
       ${stat('#/pending', '待处理', big(st.todos, `${st.todos} 件事`, 'c-red', '无事件'), '供应商少货、缺货备忘', 'wide')}
     </div>
     <a class="card acct" href="#/acct/cny">
@@ -1054,7 +1054,7 @@ views.collect = async () => {
       <button type="button" class="btn orange block" data-ok="${esc(o.id)}">按这个数量入库</button>
     </div>`;
   return {
-    title: '代收点',
+    title: '🏠 代收点',
     sub: '代收点库存',
     back: ['#/home', '进货物流'],
     html: `
@@ -1294,7 +1294,7 @@ views.transit = async () => {
     </div>`;
   };
   return {
-    title: '巴西在途',
+    title: '🛫 巴西在途',
     sub: '到了就点“到巴西了”去核对',
     back: ['#/home', '进货物流'],
     html: `${list.length ? list.map(card).join('') : '<div class="card empty">没有在路上的货</div>'}
@@ -1372,7 +1372,7 @@ views.arrival = async (parts) => {
     render();
   };
   return {
-    title: '巴西到货',
+    title: '🛬 巴西到货',
     sub: '到了多少就入库多少，同时结算成本',
     back: ['#/home', '进货物流'],
     html: `
