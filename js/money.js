@@ -1,6 +1,7 @@
 // 钱和成本的计算（不画界面）
 // 订单货款：order {pay: 'paid'|'unpaid', amount 货款(人民币，null=待定), paid 下单时已付, payMethod, unitCost{大类:每件人民币}}
 // loan：向个人借入 {date, amount, note}（人民币账户 +，个人垫资 +）
+// cnyOut：手动支出 {date, amount, note}（人民币账户 −，例如用人民币付的物流费）
 // supplierTx：供应商账手记 {supplierId, kind: pay 付款 | deduct 扣款/优惠 | refund 退款到账户, amount, method, date, note}
 import * as F from './flow.js';
 
@@ -171,6 +172,8 @@ export function cnyMoves(f, excludeId = null, since = null) {
     if (since && (x.createdAt || '') < since) continue;
     if (x.type === 'cnyIn') {
       mv.push({ date: x.date, amount: (x.amount || 0) - (x.repay || 0), text: `注入采购资金${x.repay ? `（共 ¥${x.amount}，其中还垫资 ¥${x.repay}）` : ''}${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/cny/edit/${enc(x.id)}`, bid: x.id });
+    } else if (x.type === 'cnyOut') {
+      mv.push({ date: x.date, amount: -(x.amount || 0), text: `手动支出${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/out/edit/${enc(x.id)}`, bid: x.id });
     } else if (x.type === 'loan') {
       mv.push({ date: x.date, amount: x.amount || 0, text: `向个人借入${x.note ? ` · ${x.note}` : ''}`, href: `#/acct/loan/edit/${enc(x.id)}`, bid: x.id });
     } else if (x.type === 'order' && x.pay === 'paid' && x.paid > 0 && !x.acctHide) {

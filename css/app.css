@@ -16,7 +16,7 @@
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 /* 整个 App 固定在屏幕里：标题和底部标签不动，只有中间内容滚动；拉到头就停，不回弹 */
 html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; }
-html { background: #2f221b; }
+html { background: #fff; }
 body {
   color: var(--text);
   font: 16px/1.45 -apple-system, "PingFang SC", system-ui, sans-serif;
@@ -39,7 +39,7 @@ body {
 }
 body::before {
   content: ""; position: fixed; inset: 0; z-index: -1;
-  background: linear-gradient(165deg, #6e5240 0%, #4a352a 55%, #2f221b 100%);
+  background: #fff;
 }
 a { color: inherit; text-decoration: none; }
 button { font: inherit; color: inherit; cursor: pointer; }
@@ -262,7 +262,7 @@ input:disabled { opacity: .6; }
 .sh-money { font-size: 19px; font-weight: 750; white-space: nowrap; }
 .sh-empty { text-align: center; color: var(--muted); padding: 36px 20px; }
 .sh-modal { position: fixed; inset: 0; background: #0007; display: flex; align-items: flex-end; z-index: 50; }
-.sh-sheet { overscroll-behavior: contain; background: #4a352a; width: 100%; border-radius: 28px 28px 0 0; padding: 18px 20px calc(22px + env(safe-area-inset-bottom)); max-height: 88vh; overflow: auto; color: var(--text); }
+.sh-sheet { overscroll-behavior: contain; background: #f5f5f7; width: 100%; border-radius: 28px 28px 0 0; padding: 18px 20px calc(22px + env(safe-area-inset-bottom)); max-height: 88vh; overflow: auto; color: var(--text); }
 .sh-handle { width: 42px; height: 5px; background: rgba(255, 255, 255, .3); border-radius: 5px; margin: 0 auto 18px; }
 .sh-sheet h2 { margin: 4px 0 16px; font-size: 23px; }
 .sh-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
@@ -323,14 +323,14 @@ body.batch main { padding-bottom: calc(90px + env(safe-area-inset-bottom)); }
   --red: #e84d3c; --green: #16a05d; --blue: #007aff;
   color-scheme: light;
 }
-html, body::before { background: #f5f5f7; }
+html, body, body::before { background: #fff; }
 .c-red { color: var(--red) !important; }
 .c-green { color: var(--green) !important; }
 .c-blue { color: var(--blue) !important; }
 
 /* 卡片：白底 + 很淡的边框和阴影 */
 .card, .stat, .item, .sh-card, .sh-total, .sh-history, .sh-bal, .sh-date, .paycard {
-  background: #fff; border: 1px solid #ececf0; box-shadow: 0 1px 3px rgba(0, 0, 0, .04);
+  background: #fff; border: 1px solid #e8e8ed; box-shadow: 0 1px 6px rgba(0, 0, 0, .05);
 }
 .card.rows .row + .row, .sh-shell, .sh-month { border-color: #f0f0f2; }
 .sh-row { background: #fff; }
@@ -375,6 +375,7 @@ body.batch [data-bid].picked { background-color: #eef5ff; }
 .sh-date-editor { background: #fff; }
 .sh-total.exp strong, .sh-money.exp, .sh-bal.exp strong, .sh-total .sh-personal { color: var(--red); }
 .sh-total.inc strong, .sh-money.inc, .sh-bal.inc strong { color: var(--green); }
+.sh-bal.cash strong { color: var(--blue); }
 .sh-total.cash strong { color: var(--blue); }
 .sh-total .sh-personal { border-top-color: #f0f0f2; }
 .sh-icon { background: #f0f0f2; }
@@ -391,3 +392,66 @@ body.batch [data-bid].picked { background-color: #eef5ff; }
 .pc-t { font-size: 18px; font-weight: 700; }
 .pc-v { font-size: 13px; color: var(--muted); }
 .pc-v b { font-size: 15px; }
+
+/* ===== 0.10.0 ===== */
+/* 没有数据：不显示 0，用很淡的字和小图标 */
+.n.none, .acct-n.none { color: var(--muted) !important; font-weight: 500; font-size: 18px !important; }
+.card.empty::before, .sh-empty::before {
+  content: ""; display: block; width: 32px; height: 32px; margin: 0 auto 8px; opacity: .22;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23111' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 13l2.5-7h13L21 13v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z'/%3E%3Cpath d='M3 13h5l1.5 2.5h5L16 13h5'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+/* 首页两张巴币开销卡：一个大数字 + “＋ 记一笔” */
+.brl2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.brlcard { display: flex; flex-direction: column; gap: 8px; }
+.brl-main { display: flex; flex-direction: column; gap: 2px; }
+.brlcard .acct-n { font-size: 21px; }
+.brlcard .s { font-size: 12px; color: var(--muted); }
+.btn.quick { height: 38px; min-height: 0; font-size: 14px; background: #f0f0f2; color: var(--blue); font-weight: 600; }
+@media (max-height: 760px) { main.fill .brlcard { padding: 8px 12px; gap: 6px; } main.fill .brlcard .acct-n { font-size: 18px; } }
+
+/* 下拉选择（手机上弹出系统菜单） */
+.dd select {
+  width: 100%; height: 50px; font-size: 17px; padding: 0 40px 0 14px; border-radius: 14px; border: 1px solid #ddd; color: #111;
+  -webkit-appearance: none; appearance: none;
+  background: #fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%238e8e93' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 16px center / 12px 8px;
+}
+
+/* 新建代收点订单顶部进度 */
+.steps { position: sticky; top: 0; z-index: 2; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; padding: 4px 0 8px; background: var(--sheet-bg, #fff); }
+.steps button { border: 0; background: #f0f0f2; border-radius: 12px; padding: 6px 2px; font-size: 12px; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 3px; }
+.steps b { width: 22px; height: 22px; border-radius: 50%; background: #fff; color: #111; display: grid; place-items: center; font-size: 12px; }
+.steps .done b { background: var(--green); color: #fff; }
+.steps .now { background: #111; color: #fff; }
+
+/* 半屏弹出面板 */
+.fsheet-wrap {
+  position: fixed; left: 0; right: 0; top: var(--app-top, 0px); height: var(--app-h, 100%); z-index: 40;
+  display: flex; align-items: flex-end; justify-content: center; background: rgba(0, 0, 0, 0); transition: background .25s;
+}
+.fsheet-wrap.show { background: rgba(0, 0, 0, .3); }
+.fsheet {
+  --sheet-bg: #f7f7f9;
+  width: 100%; max-width: 560px; max-height: calc(100% - 40px - env(safe-area-inset-top)); background: var(--sheet-bg);
+  border-radius: 24px 24px 0 0; display: flex; flex-direction: column; transform: translateY(100%); transition: transform .26s ease;
+  box-shadow: 0 -4px 24px rgba(0, 0, 0, .12);
+}
+.fsheet-wrap.show .fsheet { transform: none; }
+.fs-handle { width: 40px; height: 5px; border-radius: 3px; background: #ccc; margin: 8px auto 0; flex: none; }
+.fs-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding: 8px 18px 10px; flex: none; }
+.fs-head h2 { margin: 0; font-size: 22px; font-weight: 600; }
+.fs-head .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.fs-x { border: 0; background: #e9e9ee; width: 34px; height: 34px; border-radius: 50%; font-size: 15px; flex: none; color: #111; }
+.fs-body { overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 0 18px calc(20px + env(safe-area-inset-bottom)); }
+.fs-inner { display: flex; flex-direction: column; gap: 12px; }
+body.kb .fs-body { padding-bottom: 20px; }
+
+/* 底部“已删除 · 撤销” */
+.undobar {
+  position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 90px); z-index: 60;
+  transform: translate(-50%, 20px); opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s;
+  background: #111; color: #fff; border-radius: 16px; padding: 8px 8px 8px 18px; display: flex; align-items: center; gap: 18px;
+  font-size: 15px; box-shadow: 0 6px 20px rgba(0, 0, 0, .2); white-space: nowrap;
+}
+.undobar.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+.undobar button { border: 0; background: #fff; color: #111; font-weight: 700; font-size: 15px; padding: 7px 14px; border-radius: 10px; }
