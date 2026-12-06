@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as F from './flow.js';
 import * as M from './money.js';
 
-const VERSION = '0.12.3';
+const VERSION = '0.13.0';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -35,7 +35,8 @@ const fmtTime = (iso) => {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
 const fmtMD = (iso) => { const d = new Date(iso); return `${d.getMonth() + 1}月${d.getDate()}日`; };
-const daysSince = (iso) => (iso ? Math.floor((Date.now() - new Date(iso).getTime()) / 86400000) : null);
+// 只有日期的（如 2026-12-01）按手机本地日期算，避免时区差一天；完整时间按实际经过的时间算
+const daysSince = (iso) => (!iso ? null : /^\d{4}-\d{2}-\d{2}$/.test(iso) ? daysBetween(iso, today()) : Math.floor((Date.now() - new Date(iso).getTime()) / 86400000));
 
 function toast(msg, ms = 1800) {
   const el = $('#toast');
@@ -2524,6 +2525,7 @@ views.settings = async (parts) => {
 
   const [w, items, last, pin, lr, rsCN, rsBR, lp] = await Promise.all([who(), db.allItems(), db.getKV('lastBackup'), db.getKV('pin'), lastReset(), lastShopReset('cn'), lastShopReset('br'), lastPointDel()]);
   const bd = daysSince(last);
+  const kept = await navigator.storage?.persisted?.().catch(() => null);
   const cnt = (t) => items.filter((x) => x.type === t && x.active !== false).length;
   const row = (href, label, right = '') => `<a class="row" href="${href}"><span>${label}</span><span class="right">${right} ›</span></a>`;
   return {
@@ -2552,7 +2554,7 @@ views.settings = async (parts) => {
       <button type="button" class="row" id="csvCN"><span>导出中国店铺销售（CSV）</span><span class="right">›</span></button>
       <button type="button" class="row" id="csvBR"><span>导出巴西店铺账单（CSV）</span><span class="right">›</span></button>
     </div>
-    <small class="hint">上次备份：${bd == null ? '还没备份过' : bd === 0 ? '今天' : `${bd} 天前`}</small>
+    <small class="hint">上次备份：${bd == null ? '还没备份过' : bd === 0 ? '今天' : `${bd} 天前`} · 本机数据长期保存：${kept ? '已开启' : kept === false ? '未开启（从主屏幕图标打开会更稳）' : '无法确认'}</small>
     <span class="label">其他</span>
     <div class="card rows">
       <button type="button" class="row" id="whoBtn"><span>本机记录人</span><span class="right">${WHO[w]} ›</span></button>
@@ -2796,7 +2798,7 @@ async function openStockView(stage, idRaw) {
 
 // ---------- 备份 ----------
 async function doExport(opts = {}) {
-  const data = await db.exportAll();
+  const data = { ...(await db.exportAll()), appVersion: VERSION };
   const d = new Date();
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
   const name = `mailatu-caigou-backup-${stamp}.json`;
@@ -2830,9 +2832,12 @@ async function doImport(file) {
   try {
     const data = JSON.parse(await file.text());
     db.validateBackup(data);
-    const ok = confirm(`备份时间：${fmtTime(data.exportedAt)}\n资料 ${data.items.length} 条、修改记录 ${data.log.length} 条。\n\n确定用它替换本机全部数据？此操作不能撤销。建议先导出一次当前数据。`);
+    const bv = data.appVersion || '';
+    const verLine = bv === VERSION ? `备份版本：${bv}（和当前一样）` : `注意：这个备份是 ${bv ? `${bv} 版` : '旧版（没有版本号）'} 导出的，当前 App 是 ${VERSION} 版。导入后会自动转换成新格式。`;
+    const ok = confirm(`备份时间：${fmtTime(data.exportedAt)}\n${verLine}\n资料 ${data.items.length} 条、修改记录 ${data.log.length} 条。\n\n确定用它替换本机全部数据？此操作不能撤销。建议先导出一次当前数据。`);
     if (!ok) return;
     await db.importAll(data);
+    await migrate();
     toast('已恢复', 2500);
     go('#/home');
     render();
@@ -3390,6 +3395,10 @@ async function start() {
     if (file) doImport(file);
   });
   window.addEventListener('hashchange', render);
+  db.onChange(() => {
+    const busy = SHEET.el || document.activeElement?.matches?.('input, textarea, select');
+    if (!busy) render();
+  });
   // 金额框：离开时加千分位（1,234.50），点进去时去掉，方便改
   document.addEventListener('focusout', (e) => {
     const el = e.target;

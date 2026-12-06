@@ -8,6 +8,11 @@ export const SCHEMA = 1;
 
 let dbp = null;
 
+// 同一部手机上开了两个窗口（比如主屏幕 App 和 Safari）时，一边保存了通知另一边刷新
+const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('mailatu-caigou') : null;
+const changed = () => { try { bc?.postMessage('changed'); } catch { /* 不支持就算了 */ } };
+export function onChange(fn) { if (bc) bc.onmessage = () => fn(); }
+
 function open() {
   if (dbp) return dbp;
   dbp = new Promise((resolve, reject) => {
@@ -42,7 +47,7 @@ async function run(stores, mode, fn) {
     Promise.resolve()
       .then(() => fn(t))
       .then((v) => { out = v; }, (e) => { try { t.abort(); } catch (_) {} reject(e); });
-    t.oncomplete = () => resolve(out);
+    t.oncomplete = () => { if (mode === 'readwrite') changed(); resolve(out); };
     t.onerror = () => reject(t.error);
     t.onabort = () => reject(t.error || new Error('保存失败'));
   });
