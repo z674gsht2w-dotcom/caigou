@@ -1,8 +1,9 @@
 import * as db from './db.js';
 import * as F from './flow.js';
 import * as M from './money.js';
+import * as sync from './sync.js';
 
-const VERSION = '0.13.0';
+const VERSION = '1.0.0';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -151,8 +152,9 @@ async function who() { return db.getKV('who', 'me'); }
 async function seedIfNeeded() {
   if (await db.getKV('seeded')) return;
   const w = await who();
+  // 默认项用固定编号，两部手机各自生成也是同一条，同步后不会重复
   for (const [type, rows] of Object.entries(SEED)) {
-    for (const r of rows) await db.saveItem({ type, active: true, ...r }, w);
+    for (const [i, r] of rows.entries()) await db.saveItem({ id: `seed-${type}-${i + 1}`, type, active: true, ...r }, w);
   }
   await db.setKV('seeded', true);
 }
@@ -747,7 +749,10 @@ function trackingRow(no, editHref) {
 }
 
 // ---------- 订单图片：压缩后存在本机 ----------
-async function compressImage(file, max = 1600, q = 0.8) {
+// 每张图压到 100KB 以内（base64 文本约 136000 个字符）：从大到小依次试，直到够小
+const IMG_MAX_CHARS = 136000;
+const IMG_STEPS = [[1280, 0.8], [1280, 0.65], [1024, 0.7], [1024, 0.55], [800, 0.6], [800, 0.45], [640, 0.5], [640, 0.35]];
+async function compressImage(file) {
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise((res, rej) => {
@@ -756,12 +761,17 @@ async function compressImage(file, max = 1600, q = 0.8) {
       i.onerror = () => rej(new Error('这张图片打不开'));
       i.src = url;
     });
-    const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-    const c = document.createElement('canvas');
-    c.width = Math.round(img.naturalWidth * k);
-    c.height = Math.round(img.naturalHeight * k);
-    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    return c.toDataURL('image/jpeg', q);
+    let out = '';
+    for (const [max, q] of IMG_STEPS) {
+      const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.naturalWidth * k));
+      c.height = Math.max(1, Math.round(img.naturalHeight * k));
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      out = c.toDataURL('image/jpeg', q);
+      if (out.length <= IMG_MAX_CHARS) break;
+    }
+    return out;
   } finally { URL.revokeObjectURL(url); }
 }
 
@@ -2500,6 +2510,8 @@ views.settings = async (parts) => {
   if (sub === 'opening') return openingView();
   if (sub === 'openstock') return openStockView(parts[2], parts[3]);
   if (sub === 'pin') return pinView(parts[2]);
+  if (sub === 'sync') return syncView();
+  if (sub === 'conflicts') return conflictsView();
   if (sub === 'money') {
     return {
       title: '汇款进账户 / 借款 / 还款',
@@ -2549,6 +2561,7 @@ views.settings = async (parts) => {
     </div>
     <span class="label">数据</span>
     <div class="card rows">
+      ${row('#/settings/sync', '☁️ 云同步', await syncText())}
       <button type="button" class="row" id="exp"><span>导出备份</span><span class="right">${last ? `上次 ${fmtMD(last)}` : '还没导出过'} ›</span></button>
       <button type="button" class="row" id="imp"><span>导入备份</span><span class="right">›</span></button>
       <button type="button" class="row" id="csvCN"><span>导出中国店铺销售（CSV）</span><span class="right">›</span></button>
@@ -2565,8 +2578,8 @@ views.settings = async (parts) => {
       ${lr ? `<button type="button" class="row" id="undoReset"><span>撤销最近一次账户重置</span><span class="right">${ACCT_NAME[lr.acct]} · ${fmtMD(lr.at)} ›</span></button>`
         : '<div class="row"><span class="muted">撤销最近一次账户重置</span><span class="right">没有（保留 7 天）</span></div>'}
       ${lp ? `<button type="button" class="row" id="undoPoint"><span>撤销删除代收点「${esc(lp.name)}」</span><span class="right">${fmtMD(lp.at)} ›</span></button>` : ''}
-      ${rsCN ? `<button type="button" class="row" id="undoCN"><span>撤销中国店铺数据重置</span><span class="right">${rsCN.items.length} 条 · ${fmtMD(rsCN.at)} ›</span></button>` : ''}
-      ${rsBR ? `<button type="button" class="row" id="undoBR"><span>撤销巴西店铺数据重置</span><span class="right">${rsBR.items.length} 条 · ${fmtMD(rsBR.at)} ›</span></button>` : ''}
+      ${rsCN ? `<button type="button" class="row" id="undoCN"><span>撤销中国店铺数据重置</span><span class="right">${rsCN.ids.length} 条 · ${fmtMD(rsCN.at)} ›</span></button>` : ''}
+      ${rsBR ? `<button type="button" class="row" id="undoBR"><span>撤销巴西店铺数据重置</span><span class="right">${rsBR.ids.length} 条 · ${fmtMD(rsBR.at)} ›</span></button>` : ''}
     </div>
     <span class="label">危险操作</span>
     <div class="card rows">
@@ -2834,7 +2847,8 @@ async function doImport(file) {
     db.validateBackup(data);
     const bv = data.appVersion || '';
     const verLine = bv === VERSION ? `备份版本：${bv}（和当前一样）` : `注意：这个备份是 ${bv ? `${bv} 版` : '旧版（没有版本号）'} 导出的，当前 App 是 ${VERSION} 版。导入后会自动转换成新格式。`;
-    const ok = confirm(`备份时间：${fmtTime(data.exportedAt)}\n${verLine}\n资料 ${data.items.length} 条、修改记录 ${data.log.length} 条。\n\n确定用它替换本机全部数据？此操作不能撤销。建议先导出一次当前数据。`);
+    const cloudLine = sync.signedIn() ? '\n\n⚠️ 你已登录云同步：导入会同时覆盖云端数据，你们所有设备都会变成备份里的样子。' : '';
+    const ok = confirm(`备份时间：${fmtTime(data.exportedAt)}\n${verLine}\n资料 ${data.items.length} 条、修改记录 ${data.log.length} 条。${cloudLine}\n\n确定用它替换本机全部数据？此操作不能撤销。建议先导出一次当前数据。`);
     if (!ok) return;
     await db.importAll(data);
     await migrate();
@@ -2844,6 +2858,136 @@ async function doImport(file) {
   } catch (err) {
     alert(`恢复失败：${err instanceof SyntaxError ? '文件内容不是有效的备份' : err.message}\n本机数据没有改动。`);
   }
+}
+
+// ---------- 云同步 ----------
+async function syncText() {
+  if (!sync.enabled()) return '未启用';
+  if (!sync.signedIn()) return '未登录';
+  const n = await sync.pendingCount();
+  const st = sync.state;
+  if (st.status === 'syncing') return '同步中…';
+  if (st.status === 'offline') return `离线${n ? `，待上传 ${n} 条` : ''}`;
+  if (st.status === 'error') return '出错了';
+  if (st.status === 'out') return '要重新登录';
+  return n ? `待上传 ${n} 条` : '已同步';
+}
+
+async function syncView() {
+  const on = sync.enabled();
+  const si = sync.signedIn();
+  const st = sync.state;
+  const pend = si ? await sync.pendingCount() : 0;
+  const conf = si ? (await sync.getConflicts()).length : 0;
+  const ago = st.lastOk ? Math.max(0, Math.round((Date.now() - st.lastOk) / 60000)) : null;
+  const skew = Math.abs(st.skew || 0) > 120000;
+  let body;
+  if (!on) {
+    body = `<div class="card"><span class="item-title">云同步还没启用</span><span class="hint">要先在 Firebase 后台建好项目，再把配置填进 App（js/firebase-config.js）。启用之前，数据只存在这部手机里。</span></div>`;
+  } else if (!si) {
+    body = `
+    <form id="f" class="card form">
+      <label class="field">邮箱<input name="email" type="email" autocomplete="username" autocapitalize="off" inputmode="email"></label>
+      <label class="field">密码<input name="pw" type="password" autocomplete="current-password"></label>
+      <button class="btn orange big" type="submit">登录并同步</button>
+      <button class="btn block" type="button" id="forgot">忘记密码（发重置邮件）</button>
+    </form>
+    ${st.error ? `<div class="card"><span class="hint warn">${esc(st.error)}</span></div>` : ''}
+    <div class="card"><span class="hint">账号由你在 Firebase 后台建好（你和老婆各一个）。第一次登录时：云端是空的，就把这部手机的数据传上去；云端已有数据，就用云端的替换这部手机上的。以后联网会自动同步。</span></div>`;
+  } else {
+    body = `
+    <div class="card rows">
+      <div class="row"><span>账号</span><span class="right">${esc(sync.accountEmail())}</span></div>
+      <div class="row"><span>状态</span><span class="right">${esc(await syncText())}</span></div>
+      <div class="row"><span>上次同步</span><span class="right">${ago == null ? '还没有' : ago === 0 ? '刚刚' : `${ago} 分钟前`}</span></div>
+      <div class="row"><span>还没上传的改动</span><span class="right">${pend} 条</span></div>
+    </div>
+    ${st.status === 'error' && st.error ? `<div class="card"><span class="hint warn">${esc(st.error)}</span></div>` : ''}
+    ${skew ? `<div class="card"><span class="hint warn">这部手机的时间和服务器相差超过 2 分钟。请把「设置 → 通用 → 日期与时间」打开“自动设置”，否则同一条记录两边都改时可能判断错谁更新。</span></div>` : ''}
+    <button class="btn orange big" type="button" id="syncNow">立即同步</button>
+    <div class="card rows">${`<a class="row" href="#/settings/conflicts"><span>同步冲突记录</span><span class="right">${conf} 条 ›</span></a>`}</div>
+    <button class="btn block" type="button" id="signOut">退出登录</button>
+    <div class="card"><span class="hint">联网并打开 App 时每分钟自动同步一次，录完一条几秒后也会同步。断网时照常录入，联网后自动补传。退出登录不会删除这部手机上的数据。</span></div>`;
+  }
+  return {
+    title: '云同步',
+    sub: si ? '两部手机的数据保持一致' : '登录后两部手机共用一份数据',
+    back: ['#/settings', '设置'],
+    html: body,
+    bind() {
+      $('#f')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fm = e.target;
+        const btn = fm.querySelector('button[type=submit]');
+        btn.disabled = true;
+        btn.textContent = '登录中…';
+        try {
+          const r = await sync.signIn(fm.email.value, fm.pw.value, async (n) => confirm(`云端已经有数据了。\n\n这部手机上现有的 ${n} 条记录会被云端的数据替换掉（建议先到 设置 → 导出备份 存一份）。\n\n继续登录吗？`));
+          if (!r.cancelled) { toast('已登录，正在同步'); go('#/settings'); }
+        } catch (err) {
+          alert(err.message);
+        }
+        render();
+      });
+      $('#forgot')?.addEventListener('click', async () => {
+        const em = $('#f').email.value.trim();
+        if (!em) return alert('先在上面填你的邮箱');
+        try { await sync.resetPassword(em); alert('已发出重置密码邮件，请到邮箱里点链接设置新密码。'); } catch (err) { alert(err.message); }
+      });
+      $('#syncNow')?.addEventListener('click', async () => {
+        $('#syncNow').disabled = true;
+        await sync.syncNow();
+        render();
+      });
+      $('#signOut')?.addEventListener('click', async () => {
+        const n = await sync.pendingCount();
+        if (!confirm(n ? `还有 ${n} 条改动没上传。退出后它们仍留在这部手机上，下次登录会继续上传。\n\n退出登录吗？` : '退出登录吗？这部手机上的数据不会删除。')) return;
+        await sync.signOut();
+        render();
+      });
+    },
+  };
+}
+
+const TYPE_ZH = { order: '代收点订单', shipment: '发往巴西的货', sale: '销售订单', todo: '待处理', shopRec: '巴西店铺记账', brlSpend: '巴币开销', cnyIn: '注入采购资金', cnyOut: '手动支出', loan: '借款', supplierTx: '供应商账', supplier: '供应商', point: '代收点', channel: '渠道', category: '大类', carrier: '带货人', image: '图片', stockAdj: '代收点库存调整', openStock: '期初库存', shortage: '少货' };
+const FIELD_ZH = { amount: '金额', date: '日期', note: '备注', qty: '数量', supplierId: '供应商', pointId: '代收点', tracking: '运单号', pay: '付款', paid: '已付', status: '状态', name: '名称', price: '价格', costPrice: '成本价', brl: '巴币', cny: '人民币', kg: '公斤', pricePerKg: '每公斤价', freightTotal: '运费', total: '总额', active: '启用', received: '实际到货', lost: '丢失', arrivedDate: '到达日期' };
+const META_KEYS = new Set(['id', 'type', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy', 'dev', 'deleted']);
+const short = (v) => { const t = typeof v === 'object' ? JSON.stringify(v) : String(v ?? '空'); return t.length > 40 ? `${t.slice(0, 40)}…` : t; };
+
+async function conflictsView() {
+  const list = await sync.getConflicts();
+  const diff = (c) => {
+    const me = c.from === 'me';
+    if (!c.loser) return me ? '你在这部手机上删除了它，但另一部手机后来修改了它，所以它被恢复了。' : '另一部手机删除了它，但你后来又修改了它，所以保留了你的修改。';
+    const head = me ? '你这部手机的修改，被另一部手机更晚的修改盖掉了。' : '另一部手机的修改，被你这部手机更晚的修改盖掉了。';
+    if (!c.winner) return `${head}（它现在是被删除的状态）`;
+    const keys = [...new Set([...Object.keys(c.loser), ...Object.keys(c.winner)])].filter((k) => !META_KEYS.has(k) && !['bu', 'bdev'].includes(k) && JSON.stringify(c.loser[k]) !== JSON.stringify(c.winner[k]));
+    return `${head}${keys.slice(0, 5).map((k) => `${FIELD_ZH[k] || k}：被盖掉的是 ${short(c.loser[k])}，现在是 ${short(c.winner[k])}`).join('；')}`;
+  };
+  return {
+    title: '同步冲突记录',
+    sub: '同一条记录两部手机都改了，留下了更晚改的',
+    back: ['#/settings/sync', '云同步'],
+    html: list.length ? list.map((c, i) => `
+      <div class="card">
+        <span class="item-title">${esc(TYPE_ZH[c.type] || c.type)} · ${esc(fmtTime(c.at))}</span>
+        <span class="hint">${esc(diff(c))}</span>
+        ${c.loser ? `<button type="button" class="btn" data-keep="${i}">改回被盖掉的那一版</button>` : ''}
+        <button type="button" class="btn block" data-ok="${i}">知道了</button>
+      </div>`).join('') + '<button type="button" class="btn block" id="clr">全部清除</button>'
+      : '<div class="card empty">没有冲突。同一条记录两边同时改的情况很少，真发生了会记在这里。</div>',
+    bind() {
+      $$('[data-keep]').forEach((b) => b.addEventListener('click', async () => {
+        const c = list[Number(b.dataset.keep)];
+        await db.saveItem(c.loser, await who());
+        await sync.removeConflict(Number(b.dataset.keep));
+        toast('已改回');
+        render();
+      }));
+      $$('[data-ok]').forEach((b) => b.addEventListener('click', async () => { await sync.removeConflict(Number(b.dataset.ok)); render(); }));
+      $('#clr')?.addEventListener('click', async () => { await sync.clearConflicts(); render(); });
+    },
+  };
 }
 
 // ---------- 删除密码：只存加密后的结果（PBKDF2），不存明文 ----------
@@ -2984,7 +3128,7 @@ async function resetShop(side) {
   if (!(await checkPin(ans.pin))) return alert('密码不对，没有重置');
   const kv = {};
   for (const k of SIDE_KV[side]) kv[k] = await db.getKV(k);
-  await db.setKV(`shopReset_${side}`, { at: nowISO(), items, kv });
+  await db.setKV(`shopReset_${side}`, { at: nowISO(), ids: items.map((x) => x.id), kv });
   await db.saveMany([], items.map((x) => x.id), await who());
   for (const k of SIDE_KV[side]) await db.setKV(k, null);
   if (side === 'br') { SHOP.inited = false; SHOP.amt = ''; }
@@ -3002,8 +3146,8 @@ async function lastShopReset(side) {
 async function undoShopReset(side) {
   const r = await lastShopReset(side);
   if (!r) return;
-  if (!confirm(`撤销 ${fmtTime(r.at)} 的${SHOP_SIDE[side]}数据重置，恢复 ${r.items.length} 条？\n重置以后新记的${SHOP_SIDE[side]}记录会保留。`)) return;
-  await db.saveMany(r.items, [], await who());
+  if (!confirm(`撤销 ${fmtTime(r.at)} 的${SHOP_SIDE[side]}数据重置，恢复 ${r.ids.length} 条？\n重置以后新记的${SHOP_SIDE[side]}记录会保留。`)) return;
+  await db.restoreDeleted(r.ids, await who());
   for (const [k, v] of Object.entries(r.kv || {})) await db.setKV(k, v);
   await db.setKV(`shopReset_${side}`, null);
   if (side === 'br') SHOP.inited = false;
@@ -3395,6 +3539,7 @@ async function start() {
     if (file) doImport(file);
   });
   window.addEventListener('hashchange', render);
+  sync.init(() => { if (!SHEET.el && !document.activeElement?.matches?.('input, textarea, select')) render(); });
   db.onChange(() => {
     const busy = SHEET.el || document.activeElement?.matches?.('input, textarea, select');
     if (!busy) render();
