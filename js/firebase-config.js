@@ -4,6 +4,6 @@
 // members 表里登记过的两个账号，其他账号、没登录的请求一律被拒绝。
 // 在 Firebase 后台填好后，把 apiKey 和 projectId 填在下面；两项都空着就是“没启用云同步”，App 只用本机数据。
 export const FIREBASE = {
-  apiKey: '',
-  projectId: '',
+  apiKey: 'AIzaSyCk3QGFl_IVL_UTNIsy-Rg9gQ2B8xKv9NI',
+  projectId: 'mailatu-erp',
 };

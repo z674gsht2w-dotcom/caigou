@@ -3,7 +3,7 @@ import * as F from './flow.js';
 import * as M from './money.js';
 import * as sync from './sync.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 
 // ---------- 小工具 ----------
 const $ = (s, el = document) => el.querySelector(s);
